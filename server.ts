@@ -473,7 +473,7 @@ function xmlEscape(text: string): string {
  */
 async function startProject(project: ProjectInfo): Promise<void> {
 	const { name, path, launch } = project;
-	if (!launch) throw new Error(`${name} has no start command yet; set one with Command`);
+	if (!launch) throw new Error(`${name} has no start command yet`);
 	if (launch.kind === "app") {
 		const result = await $`open ${launch.target}`.nothrow().quiet();
 		if (result.exitCode !== 0) throw new Error(`failed to open ${launch.target}: ${result.stderr.toString().trim()}`);
@@ -496,7 +496,7 @@ async function startProject(project: ProjectInfo): Promise<void> {
 <dict>
 	<key>Label</key><string>${label}</string>
 	<key>ProgramArguments</key>
-	<array><string>/bin/zsh</string><string>-lc</string><string>${xmlEscape(launch.target)}</string></array>
+	<array><string>/bin/zsh</string><string>-lc</string><string>${xmlEscape(await prepareCommand(project, launch.target))}</string></array>
 	<key>WorkingDirectory</key><string>${xmlEscape(path)}</string>
 	<key>EnvironmentVariables</key>
 	<dict>
@@ -514,7 +514,53 @@ async function startProject(project: ProjectInfo): Promise<void> {
 		"utf8",
 	);
 	const result = await $`launchctl bootstrap ${domain} ${plistPath}`.nothrow().quiet();
-	if (result.exitCode !== 0) throw new Error(`failed to start ${name}: see ${log}`);
+	if (result.exitCode !== 0) throw new Error(`failed to start ${name}: ${result.stderr.toString().trim()}`);
+	await confirmStarted(name, `${domain}/${label}`, log);
+}
+
+/**
+ * Do what anyone would do by hand before the command can work: install a
+ * fresh clone's node_modules, or open Docker Desktop and wait for its daemon.
+ */
+async function prepareCommand(project: ProjectInfo, command: string): Promise<string> {
+	const source = project.launch?.source ?? "";
+	if (source === "package.json" && !(await exists(join(project.path, "node_modules")))) {
+		return `${await detectPackageManager(project.path)} install && ${command}`;
+	}
+	if (COMPOSE_FILES.includes(source)) {
+		const waitForDocker = "docker info >/dev/null 2>&1 || { open -ga Docker; for i in {1..90}; do docker info >/dev/null 2>&1 && break; sleep 1; done; }";
+		return `${waitForDocker}; ${command}`;
+	}
+	return command;
+}
+
+/**
+ * launchd accepting the job only means it was spawned. Watch it for a few
+ * seconds: a command that exits that fast crashed (missing model, missing
+ * .env value, missing package), and the switch must say so instead of
+ * quietly flipping back off on the next refresh.
+ */
+async function confirmStarted(name: string, job: string, log: string): Promise<void> {
+	for (let waited = 0; waited < 6000; waited += 500) {
+		await Bun.sleep(500);
+		const info = await $`launchctl print ${job}`.nothrow().quiet();
+		const out = info.stdout.toString();
+		if (info.exitCode === 0 && /\bstate = running\b/.test(out)) continue;
+		const code = out.match(/last exit code = (\d+)/)?.[1];
+		if (code === "0") return; // finished cleanly, e.g. a script that hands off to a daemon
+		await $`launchctl bootout ${job}`.nothrow().quiet();
+		throw new Error(`${name} stopped right after starting${code ? ` (exit ${code})` : ""}: ${lastLogLines(await readFile(log, "utf8").catch(() => ""))}`);
+	}
+}
+
+/** The few log lines that say why a start failed: the last error line and what follows it. */
+function lastLogLines(text: string): string {
+	const wrapper = /^(at |\^|}|[{\]]$)|^error: script ".*" exited|^npm (ERR!|error) |ELIFECYCLE/;
+	const lines = text.split("\n").map((l) => l.trim()).filter((l) => l && !wrapper.test(l));
+	if (!lines.length) return "it printed nothing";
+	const errorAt = lines.findLastIndex((l) => /error|not found|missing|cannot|failed|denied/i.test(l));
+	const from = errorAt >= 0 ? Math.max(errorAt - 1, 0) : lines.length - 2;
+	return lines.slice(Math.max(from, 0), Math.max(from, 0) + 3).join(" · ").slice(0, 400);
 }
 
 /**
@@ -620,7 +666,7 @@ const server = Bun.serve({
 				if (path === "/api/apps/toggle" && req.method === "POST") {
 					if (typeof body.enabled !== "boolean") return json({ error: "enabled required" }, 400);
 					if (body.enabled && !project.launch) {
-						return json({ error: `${name} has no start command yet; set one with Command` }, 400);
+						return json({ error: `${name} has no start command yet` }, 400);
 					}
 					await (body.enabled ? startProject(project) : stopProject(project));
 					return json({ ok: true });

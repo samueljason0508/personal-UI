@@ -8,6 +8,10 @@ let scope = "all";
 let editor = null;
 let logOpen = null;
 let timer;
+/** name → wanted state while a start or stop request is in flight. */
+const pending = new Map();
+/** name → why the last start failed, shown on the row until the next attempt. */
+const failed = new Map();
 
 function gitPill(g) {
 	if (!g) return "";
@@ -45,19 +49,20 @@ function item(r) {
 	return `<div class="item">
 		<div class="row">
 			<label class="sw" title="${r.self ? "This panel runs from here, so it cannot stop itself" : r.running ? "Stop" : "Start"}">
-				<input type="checkbox" data-toggle="${name}" aria-label="Run ${name}" ${r.running ? "checked" : ""} ${r.self ? "disabled" : ""} /><span></span>
+				<input type="checkbox" data-toggle="${name}" aria-label="Run ${name}" ${(pending.has(r.name) ? pending.get(r.name) : r.running) ? "checked" : ""} ${r.self || pending.has(r.name) ? "disabled" : ""} /><span></span>
 			</label>
 			<div class="grow">
 				<div class="title">${name}
-					${r.running ? '<span class="pill good">running</span>' : ""}
+					${pending.has(r.name) ? `<span class="pill info">${pending.get(r.name) ? "starting…" : "stopping…"}</span>` : r.running ? '<span class="pill good">running</span>' : ""}
 					${r.self ? '<span class="pill warn">this panel</span>' : ""}
 					${gitPill(r.git)} ${ports}
 				</div>
 				<div class="sub" title="${esc(r.path)}">${esc(launchText(r))}${r.running ? ` · <span class="mono">${esc(procs)}</span>` : ""}</div>
+				${failed.has(r.name) && !r.running ? `<div class="callout bad" style="margin:8px 0 0;padding:7px 12px">${esc(failed.get(r.name))}</div>` : ""}
 			</div>
 			<div class="actions">
 				${r.log ? `<button class="btn sm ghost" data-act="log" data-name="${name}">${logOpen === r.name ? "Hide log" : "Log"}</button>` : ""}
-				<button class="btn sm ghost" data-act="command" data-name="${name}">${r.launch ? "Command" : "Set command"}</button>
+				${r.launch ? `<button class="btn sm ghost" data-act="command" data-name="${name}">Command</button>` : ""}
 				<button class="btn sm ghost" data-act="finder" data-name="${name}">Finder</button>
 				<button class="btn sm ghost" data-act="editor" data-name="${name}">Editor</button>
 			</div>
@@ -164,15 +169,18 @@ export default {
 				toast(`Tell the panel how to start ${name} first.`);
 				return;
 			}
-			input.disabled = true;
+			const on = input.checked;
+			failed.delete(name);
+			pending.set(name, on);
+			render();
 			try {
-				await post("/api/apps/toggle", { name, enabled: input.checked });
-				toast(`${name} ${input.checked ? "started" : "stopped"}`, "ok");
+				await post("/api/apps/toggle", { name, enabled: on });
+				toast(`${name} ${on ? "started" : "stopped"}`, "ok");
 			} catch (err) {
-				input.checked = !input.checked;
-				toast(err.message, "err");
+				failed.set(name, err.message);
+				if (on) logOpen = name;
 			}
-			input.disabled = false;
+			pending.delete(name);
 			await load(true);
 			setTimeout(() => load(false).catch(() => {}), 1500);
 		});
