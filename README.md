@@ -101,10 +101,9 @@ same reason.
   editors and pagers do not count just because their cwd is in a project.
   Matching process names and PIDs appear beneath running rows, and their
   listening ports are clickable.
-- The Projects page refreshes automatically by default while visible; uncheck
-  `auto` to pause updates, or use Refresh to sample immediately. `running only`
-  hides stopped projects. The last successful check is displayed; a failed
-  scan marks the displayed results as stale.
+- The Projects and Ports pages refresh every 3 seconds while visible; uncheck
+  Live to pause, or use Refresh to sample immediately. The Running filter hides
+  stopped projects.
 - Git status is cached per repo until HEAD or the index changes, or for 30s,
   and runs with `--no-optional-locks` so it never rewrites the index.
 - Detection requires a visible host process associated with the project. A
