@@ -255,13 +255,13 @@
 			</nav>
 			<div class="spacer"></div>
 			<div class="status" id="status"></div>
+			<button class="btn" id="reload" title="Reload this tab">Refresh</button>
 		</header>
 
 		<main>
 			<section class="panel active" id="panel-ports">
 				<div class="toolbar">
 					<input type="search" id="port-filter" placeholder="Filter by port, process or argv…" />
-					<button class="btn" id="ports-refresh">Refresh</button>
 					<label class="toggle-wrap"><input type="checkbox" id="ports-auto" /> auto</label>
 				</div>
 				<div class="card" id="ports-list"></div>
@@ -270,7 +270,6 @@
 			<section class="panel" id="panel-apps">
 				<div class="toolbar">
 					<input type="search" id="app-filter" placeholder="Filter projects…" />
-					<button class="btn" id="apps-refresh">Refresh</button>
 					<label class="toggle-wrap"><input type="checkbox" id="apps-auto" checked /> auto</label>
 					<label class="toggle-wrap"><input type="checkbox" id="apps-running-only" /> running only</label>
 				</div>
@@ -288,7 +287,6 @@
 						<button data-view="projects">Projects</button>
 					</div>
 					<input type="search" id="env-filter" placeholder="Filter…" />
-					<button class="btn" id="env-refresh">Refresh</button>
 					<label class="toggle-wrap" id="env-deps-wrap" hidden><input type="checkbox" id="env-deps" /> dependencies</label>
 				</div>
 				<div id="env-body"></div>
@@ -298,7 +296,6 @@
 			<section class="panel" id="panel-agents">
 				<div class="toolbar">
 					<div class="grow mono" id="agents-path" style="color: var(--muted)"></div>
-					<button class="btn" id="agents-reload">Reload</button>
 					<button class="btn primary" id="agents-save" disabled>Save</button>
 				</div>
 				<textarea id="agents-text" spellcheck="false"></textarea>
@@ -307,7 +304,6 @@
 			<section class="panel" id="panel-skills">
 				<div class="toolbar">
 					<input type="search" id="skill-filter" placeholder="Filter skills…" />
-					<button class="btn" id="skills-refresh">Refresh</button>
 				</div>
 				<div class="card" id="skills-list"></div>
 				<div class="hint">Writes <code>skills.ignoredSkills</code> in <code>~/.omp/agent/config.yml</code>. Restart omp to apply.</div>
@@ -316,7 +312,6 @@
 			<section class="panel" id="panel-mcp">
 				<div class="toolbar">
 					<div class="grow mono" id="mcp-path" style="color: var(--muted)"></div>
-					<button class="btn" id="mcp-refresh">Refresh</button>
 				</div>
 				<div class="card" id="mcp-list"></div>
 				<div class="hint">Writes <code>disabledServers</code> in <code>~/.omp/agent/mcp.json</code>, the highest-precedence denylist.</div>
@@ -349,6 +344,8 @@
 			// ---- tabs
 			const tabs = document.querySelectorAll("nav button");
 			const loaders = {};
+			// What the header Refresh runs per tab, when it differs from opening the tab.
+			const reloaders = {};
 			for (const btn of tabs) {
 				btn.addEventListener("click", () => {
 					for (const b of tabs) b.classList.toggle("active", b === btn);
@@ -429,7 +426,6 @@
 				}
 			}
 			loaders.ports = loadPorts;
-			$("#ports-refresh").addEventListener("click", loadPorts);
 			$("#port-filter").addEventListener("input", renderPorts);
 			let autoTimer;
 			$("#ports-auto").addEventListener("change", (e) => {
@@ -450,7 +446,6 @@
 			$("#agents-text").addEventListener("input", () => {
 				$("#agents-save").disabled = $("#agents-text").value === agentsSaved;
 			});
-			$("#agents-reload").addEventListener("click", loadAgents);
 			$("#agents-save").addEventListener("click", async () => {
 				try {
 					await api("/api/agents", { method: "PUT", body: $("#agents-text").value });
@@ -739,7 +734,6 @@
 			});
 
 			loaders.apps = loadApps;
-			$("#apps-refresh").addEventListener("click", loadApps);
 			$("#app-filter").addEventListener("input", renderApps);
 			$("#apps-running-only").addEventListener("change", renderApps);
 			let appsAutoTimer;
@@ -931,10 +925,10 @@
 			}
 			$("#env-filter").addEventListener("input", renderEnv);
 			$("#env-deps").addEventListener("change", renderEnv);
-			$("#env-refresh").addEventListener("click", () => {
+			reloaders.env = () => {
 				for (const key of Object.keys(envData)) delete envData[key];
 				loadEnv(true);
-			});
+			};
 			loaders.env = () => loadEnv();
 
 			// ---- skills
@@ -972,7 +966,6 @@
 				}
 			}
 			loaders.skills = loadSkills;
-			$("#skills-refresh").addEventListener("click", loadSkills);
 			$("#skill-filter").addEventListener("input", renderSkills);
 
 			// ---- mcp
@@ -1014,7 +1007,25 @@
 				}
 			}
 			loaders.mcp = loadMcp;
-			$("#mcp-refresh").addEventListener("click", loadMcp);
+
+			// One Refresh for whichever tab is open. Reloading AGENTS.md would
+			// discard unsaved edits, so that one asks once first.
+			let reloadArmTimer;
+			$("#reload").addEventListener("click", () => {
+				const tab = document.querySelector("nav button.active").dataset.tab;
+				const btn = $("#reload");
+				if (tab === "agents" && !$("#agents-save").disabled && btn.dataset.armed !== "1") {
+					btn.dataset.armed = "1";
+					btn.textContent = "Discard edits?";
+					clearTimeout(reloadArmTimer);
+					reloadArmTimer = setTimeout(() => { btn.dataset.armed = "0"; btn.textContent = "Refresh"; }, 3000);
+					return;
+				}
+				clearTimeout(reloadArmTimer);
+				btn.dataset.armed = "0";
+				btn.textContent = "Refresh";
+				(reloaders[tab] ?? loaders[tab])?.();
+			});
 
 			loadPorts();
 		</script>
