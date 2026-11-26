@@ -100,6 +100,39 @@ test("Apps stops a project server that was started outside the panel", async () 
 	}
 });
 
+test("Environment lists project env keys without values and reveals one on request", async () => {
+	const root = await mkdtemp(join(tmpdir(), "panel-env-"));
+	let stopServer: (() => Promise<void>) | undefined;
+	try {
+		const project = join(root, "with-env");
+		await mkdir(project);
+		await writeFile(join(project, ".env"), '# comment\nexport OPENAI_API_KEY="sk-test-123"\nPORT=3000 # inline\n');
+		await writeFile(join(project, "pyproject.toml"), '[project]\nname = "x"\nrequires-python = ">=99"\n');
+		await mkdir(join(project, ".venv"));
+		await writeFile(join(project, ".venv", "pyvenv.cfg"), "home = /x\nversion_info = 3.12.4.final.0\n");
+		await mkdir(join(root, "empty"));
+
+		const panel = await startPanel(root, join(root, "projects.json"));
+		stopServer = panel.stop;
+		const listing = await (await fetch(`${panel.base}/api/env/projects`)).text();
+		expect(listing).not.toContain("sk-test-123");
+		const row = (JSON.parse(listing) as { name: string; venv: unknown; envFiles: unknown; pins: unknown }[]).find((r) => r.name === "with-env");
+		expect(row?.venv).toEqual({ dir: ".venv", python: "3.12.4" });
+		expect(row?.envFiles).toEqual([{ file: ".env", keys: [{ name: "OPENAI_API_KEY", secret: true }, { name: "PORT", secret: false }] }]);
+		// The venv's Python is what the project runs, so it is what the pin is checked against.
+		expect(row?.pins).toEqual([{ tool: "python", file: "pyproject requires-python", want: ">=99", have: "3.12.4", ok: false }]);
+
+		const reveal = async (body: unknown) => panel.post("/api/env/reveal", body);
+		expect(await (await reveal({ project: "with-env", file: ".env", key: "OPENAI_API_KEY" })).json()).toEqual({ value: "sk-test-123" });
+		expect(await (await reveal({ project: "with-env", file: ".env", key: "PORT" })).json()).toEqual({ value: "3000" });
+		expect((await reveal({ project: "..", file: ".env", key: "OPENAI_API_KEY" })).status).toBe(404);
+		expect((await reveal({ project: "with-env", file: "pyproject.toml", key: "name" })).status).toBe(404);
+	} finally {
+		await stopServer?.();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 for (const scenario of ["idle shell", "server launched outside project", "server launched inside project"] as const) {
 	test(`Apps identifies ${scenario}`, async () => {
 		const root = await realpath(await mkdtemp(join(tmpdir(), "panel-processes-")));

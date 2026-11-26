@@ -6,6 +6,7 @@ import { Document, parse, parseDocument } from "yaml";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { globalEnv, packages, projectEnvs, revealGlobal, revealProject, runtimes } from "./env.ts";
 
 const HOME = homedir();
 const CONFIG_YML = join(HOME, ".omp/agent/config.yml");
@@ -840,6 +841,22 @@ const server = Bun.serve({
 					}
 					await openProject(project, body.target);
 					return json({ ok: true });
+				}
+			}
+
+			if (path.startsWith("/api/env/")) {
+				const refresh = new URL(req.url).searchParams.has("refresh");
+				if (path === "/api/env/global") return json(await globalEnv());
+				if (path === "/api/env/runtimes") return json(await runtimes(refresh));
+				if (path === "/api/env/packages") return json(await packages(refresh));
+				if (path === "/api/env/projects") return json(await projectEnvs(GIT_DIR));
+				if (path === "/api/env/reveal" && req.method === "POST") {
+					const body = asRecord(await req.json()) ?? {};
+					if (typeof body.key !== "string") return json({ error: "key required" }, 400);
+					const value = typeof body.project === "string" && typeof body.file === "string"
+						? await revealProject(GIT_DIR, body.project, body.file, body.key)
+						: await revealGlobal(body.key);
+					return value === null ? json({ error: `${body.key} not found` }, 404) : json({ value });
 				}
 			}
 

@@ -149,6 +149,24 @@
 			.pill.off { color: var(--muted); }
 			.pill.self { color: var(--warning); border-color: rgba(224, 179, 65, 0.35); background: rgba(224, 179, 65, 0.1); }
 			.pill.src { color: var(--accent); border-color: rgba(90, 169, 255, 0.3); }
+			.pill.err { color: var(--error); border-color: rgba(242, 112, 109, 0.35); background: rgba(242, 112, 109, 0.08); }
+			.pill.warn { color: var(--warning); border-color: rgba(224, 179, 65, 0.35); }
+			button.pill { font: inherit; font-size: 11px; font-weight: 600; background: none; cursor: pointer; }
+			button.pill:hover { border-color: var(--accent); color: var(--fg); }
+
+			.seg { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 2px; }
+			.seg button { background: none; border: 0; color: var(--muted); font: inherit; font-weight: 500; padding: 5px 11px; border-radius: 6px; cursor: pointer; }
+			.seg button:hover { color: var(--fg); }
+			.seg button.active { background: var(--surface-2); color: var(--fg); }
+			.env-group { margin-bottom: 18px; }
+			.env-group h3 { font-size: 13px; font-weight: 600; margin: 0 0 8px; display: flex; gap: 8px; align-items: center; }
+			.env-group h3 .count { color: var(--muted); font-weight: 500; }
+			.row.compact { padding: 7px 16px; }
+			.row .idx { color: var(--muted); width: 22px; text-align: right; flex: none; font-size: 12px; }
+			.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+			.chips .file { color: var(--muted); font-size: 12px; margin-right: 2px; }
+			.env-line { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; font-size: 12.5px; }
+			[hidden] { display: none !important; }
 
 			/* switch */
 			.sw { position: relative; width: 38px; height: 22px; flex: none; }
@@ -230,6 +248,7 @@
 			<nav>
 				<button data-tab="ports" class="active">Ports</button>
 				<button data-tab="apps">Apps</button>
+				<button data-tab="env">Environment</button>
 				<button data-tab="agents">AGENTS.md</button>
 				<button data-tab="skills">Skills</button>
 				<button data-tab="mcp">MCP</button>
@@ -257,6 +276,23 @@
 				</div>
 				<div class="card" id="apps-list"></div>
 				<div class="hint" id="apps-sample" role="status"></div>
+			</section>
+
+			<section class="panel" id="panel-env">
+				<div class="toolbar">
+					<div class="seg" id="env-views">
+						<button data-view="vars" class="active">Variables</button>
+						<button data-view="path">PATH</button>
+						<button data-view="runtimes">Runtimes</button>
+						<button data-view="packages">Packages</button>
+						<button data-view="projects">Projects</button>
+					</div>
+					<input type="search" id="env-filter" placeholder="Filter…" />
+					<button class="btn" id="env-refresh">Refresh</button>
+					<label class="toggle-wrap" id="env-deps-wrap" hidden><input type="checkbox" id="env-deps" /> dependencies</label>
+				</div>
+				<div id="env-body"></div>
+				<div class="hint" id="env-hint"></div>
 			</section>
 
 			<section class="panel" id="panel-agents">
@@ -721,6 +757,185 @@
 				if (!document.hidden && $("#panel-apps").classList.contains("active")) loadApps();
 				syncAppsAuto();
 			});
+
+			// ---- environment
+			// Read-only inventory. Secret values never arrive with the listing;
+			// Reveal fetches one value and it is forgotten on the next refresh.
+			let envView = "vars";
+			const envData = {};
+			const envRevealed = new Map();
+			const envBody = $("#env-body");
+			const envEndpoints = {
+				vars: "/api/env/global", path: "/api/env/global", runtimes: "/api/env/runtimes",
+				packages: "/api/env/packages", projects: "/api/env/projects",
+			};
+			const envHints = {
+				vars: "What a new terminal gets: an interactive login shell started fresh, not this panel's own environment. Source is the last startup file line that sets the name.",
+				path: "Searched top to bottom; the first directory holding a command wins. “shadows” lists commands an earlier directory already provides.",
+				runtimes: "What runs when you type the name in a terminal, and who installed it. “more on PATH” are copies that never run by bare name.",
+				packages: "Installed through each package manager. Homebrew outdated flags come from its last update.",
+				projects: "Per project virtualenvs, env files (key names only), and version pins checked against what is installed.",
+			};
+			const tildeHome = (p) => String(p ?? "").replace(/^\/Users\/[^/]+/, "~");
+			const envMatch = (...parts) => {
+				const q = $("#env-filter").value.trim().toLowerCase();
+				return !q || parts.join(" ").toLowerCase().includes(q);
+			};
+
+			function revealButton(id, label = "Reveal") {
+				return `<button class="btn sm" data-reveal="${esc(id)}">${envRevealed.has(id) ? "Hide" : label}</button>`;
+			}
+
+			function renderVars(g) {
+				const rows = g.vars.filter((v) => envMatch(v.name, v.value ?? "", v.source ?? ""));
+				return `<div class="card">${rows.map((v) => {
+					const id = `g:${v.name}`;
+					const value = v.secret ? (envRevealed.get(id) ?? "••••••••") : v.value;
+					return `<div class="row compact">
+						<div class="grow">
+							<div class="title mono">${esc(v.name)} ${v.secret ? '<span class="pill warn">secret</span>' : ""}
+								${v.source ? `<span class="pill src">${esc(v.source)}</span>` : '<span class="pill" title="Not assigned in a shell startup file: set by macOS, launchd, or a sourced script">inherited</span>'}</div>
+							<div class="sub mono" title="${esc(value)}">${esc(value) || "&nbsp;"}</div>
+						</div>
+						${v.secret ? revealButton(id) : ""}
+					</div>`;
+				}).join("") || '<div class="empty">No variables match.</div>'}</div>`;
+			}
+
+			function renderPath(g) {
+				const rows = g.path.map((p, i) => ({ ...p, i: i + 1 })).filter((p) => envMatch(p.dir, p.source ?? "", p.shadowed.join(" ")));
+				const missing = g.path.filter((p) => !p.exists).length;
+				const dupes = g.path.filter((p) => p.duplicate).length;
+				return `<div class="env-group"><h3>PATH <span class="count">${g.path.length} entries · ${missing} missing · ${dupes} duplicate</span></h3>
+					<div class="card">${rows.map((p) => `<div class="row compact">
+						<span class="idx">${p.i}</span>
+						<div class="grow">
+							<div class="title mono">${esc(tildeHome(p.dir))}
+								${!p.exists ? '<span class="pill err" title="Directory does not exist; this entry does nothing">missing</span>' : ""}
+								${p.duplicate ? '<span class="pill warn" title="Already earlier in PATH; this occurrence never wins">duplicate</span>' : ""}
+								${p.shadowed.length ? `<span class="pill warn" title="${esc(p.shadowed.join(", "))}">shadows ${p.shadowed.length}</span>` : ""}</div>
+							<div class="sub">${p.source ? `added in <span class="mono">${esc(p.source)}</span>` : "source not found in startup files"}</div>
+						</div>
+					</div>`).join("") || '<div class="empty">No entries match.</div>'}</div></div>`;
+			}
+
+			function renderRuntimes(list) {
+				const rows = list.filter((r) => envMatch(r.name, r.version ?? "", r.manager ?? "", r.path ?? ""));
+				return `<div class="card">${rows.map((r) => `<div class="row compact">
+					<div class="grow">
+						<div class="title"><span class="mono">${esc(r.name)}</span>
+							${r.path ? `<span class="pill src">${esc(r.manager)}</span>` : '<span class="pill">not installed</span>'}
+							${r.others.length ? `<span class="pill warn" title="${esc(r.others.map(tildeHome).join("\n"))}">${r.others.length} more on PATH</span>` : ""}</div>
+						${r.path ? `<div class="sub mono" title="${esc(r.real ?? r.path)}">${esc(r.version ?? "")} · ${esc(tildeHome(r.path))}${r.real ? ` → ${esc(tildeHome(r.real))}` : ""}</div>` : ""}
+					</div>
+				</div>`).join("") || '<div class="empty">No runtimes match.</div>'}</div>`;
+			}
+
+			function renderPackages(groups) {
+				const showDeps = $("#env-deps").checked;
+				return groups.map((g) => {
+					const visible = g.packages.filter((p) => (showDeps || !p.dependency) && envMatch(g.manager, p.name, p.version));
+					const outdated = g.packages.filter((p) => p.outdated).length;
+					const deps = g.packages.filter((p) => p.dependency).length;
+					const counts = [`${g.packages.length}`, outdated ? `${outdated} outdated` : "", deps && !showDeps ? `${deps} dependencies hidden` : ""].filter(Boolean).join(" · ");
+					if (!visible.length && !g.error && $("#env-filter").value.trim()) return "";
+					return `<div class="env-group"><h3>${esc(g.manager)} <span class="count">${counts}</span></h3>
+						<div class="card">${g.error ? `<div class="row compact"><div class="sub">${esc(g.error)}</div></div>` : visible.map((p) => `<div class="row compact">
+							<div class="grow"><div class="title"><span class="mono">${esc(p.name)}</span>
+								${p.outdated ? '<span class="pill warn">outdated</span>' : ""} ${p.dependency ? '<span class="pill">dependency</span>' : ""}</div></div>
+							<span class="mono" style="color: var(--muted)">${esc(p.version)}</span>
+						</div>`).join("") || '<div class="empty">Nothing installed.</div>'}</div></div>`;
+				}).join("") || '<div class="empty">No packages match.</div>';
+			}
+
+			function renderProjects(list) {
+				const withEnv = list.filter((p) => p.venv || p.envFiles.length || p.pins.length);
+				const rows = withEnv.filter((p) => envMatch(p.name, ...p.envFiles.map((f) => `${f.file} ${f.keys.map((k) => k.name).join(" ")}`), ...p.pins.map((x) => x.tool)));
+				const body = rows.map((p) => {
+					const pins = p.pins.map((x) => `<div class="env-line">
+						${x.ok === true ? '<span class="pill on">ok</span>' : x.ok === false ? '<span class="pill err">mismatch</span>' : '<span class="pill">unchecked</span>'}
+						<span class="mono">${esc(x.tool)} ${esc(x.want)}</span>
+						<span style="color: var(--muted)">from ${esc(x.file)} · have ${esc(x.have ?? "none")}</span>
+					</div>`).join("");
+					const files = p.envFiles.map((f) => `<div class="chips"><span class="file mono">${esc(f.file)}</span>${f.keys.map((k) => {
+						const id = `p:${p.name}\n${f.file}\n${k.name}`;
+						const shown = envRevealed.get(id);
+						return `<button class="pill ${k.secret ? "warn" : ""}" data-reveal="${esc(id)}" title="Click to ${shown === undefined ? "reveal" : "hide"} the value">${esc(k.name)}${shown === undefined ? "" : `=${esc(shown)}`}</button>`;
+					}).join("") || '<span class="file">no keys</span>'}</div>`).join("");
+					return `<div class="row"><div class="grow">
+						<div class="title">${esc(p.name)} ${p.venv ? `<span class="pill src">${esc(p.venv.dir)} · Python ${esc(p.venv.python ?? "?")}</span>` : ""}</div>
+						${pins}${files}
+					</div></div>`;
+				}).join("");
+				const hidden = list.length - withEnv.length;
+				return `<div class="card">${body || '<div class="empty">No projects match.</div>'}</div>
+					${hidden ? `<div class="hint">${hidden} folders have no virtualenv, env file, or version pin.</div>` : ""}`;
+			}
+
+			function renderEnv() {
+				const data = envData[envEndpoints[envView]];
+				$("#env-hint").textContent = envHints[envView];
+				$("#env-deps-wrap").hidden = envView !== "packages";
+				if (!data) {
+					envBody.innerHTML = '<div class="card"><div class="empty">Loading…</div></div>';
+					return;
+				}
+				envBody.innerHTML = {
+					vars: renderVars, path: renderPath, runtimes: renderRuntimes, packages: renderPackages, projects: renderProjects,
+				}[envView](data);
+			}
+
+			async function loadEnv(refresh = false) {
+				const view = envView;
+				const endpoint = envEndpoints[view];
+				if (refresh) envRevealed.clear();
+				if (!refresh && envData[endpoint]) return renderEnv();
+				renderEnv();
+				try {
+					envData[endpoint] = await api(`${endpoint}${refresh ? "?refresh=1" : ""}`);
+					if (view === envView) renderEnv();
+				} catch (e) {
+					say(e.message, "err");
+					if (view === envView) envBody.innerHTML = `<div class="card"><div class="empty">${esc(e.message)}</div></div>`;
+				}
+			}
+
+			envBody.addEventListener("click", async (e) => {
+				const btn = e.target.closest("[data-reveal]");
+				if (!btn) return;
+				const id = btn.dataset.reveal;
+				if (envRevealed.has(id)) {
+					envRevealed.delete(id);
+					return renderEnv();
+				}
+				const [scope, ...rest] = id.split(":");
+				const [project, file, key] = scope === "p" ? rest.join(":").split("\n") : [undefined, undefined, rest.join(":")];
+				try {
+					const { value } = await api("/api/env/reveal", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({ project, file, key }),
+					});
+					envRevealed.set(id, value);
+					renderEnv();
+				} catch (err) {
+					say(err.message, "err");
+				}
+			});
+			for (const btn of document.querySelectorAll("#env-views button")) {
+				btn.addEventListener("click", () => {
+					envView = btn.dataset.view;
+					for (const b of document.querySelectorAll("#env-views button")) b.classList.toggle("active", b === btn);
+					loadEnv();
+				});
+			}
+			$("#env-filter").addEventListener("input", renderEnv);
+			$("#env-deps").addEventListener("change", renderEnv);
+			$("#env-refresh").addEventListener("click", () => {
+				for (const key of Object.keys(envData)) delete envData[key];
+				loadEnv(true);
+			});
+			loaders.env = () => loadEnv();
 
 			// ---- skills
 			let skillRows = [];

@@ -1,8 +1,9 @@
 # personal-UI
 
 A local control panel for the things that are otherwise scattered across `lsof`
-output, `~/git`, and dotfiles: listening ports, your local dev projects, the
-global `AGENTS.md`, omp skills, and MCP servers.
+output, `~/git`, and dotfiles: listening ports, your local dev projects, your
+shell environment and installed toolchains, the global `AGENTS.md`, omp
+skills, and MCP servers.
 
 Bun server + one HTML file for the panel itself. No build step, no
 framework there. The desktop shell (`personalui.app`) is a small
@@ -57,6 +58,7 @@ omp-panel stop         # stop
 |---|---|---|
 | Ports | Every listening TCP socket with pid and full argv | `kill` (SIGTERM, then SIGKILL) |
 | Apps | Every direct folder under `~/git`, including hidden and non-Git folders, with running or stopped state, listening ports, and git branch and uncommitted file count, refreshed every 3 seconds while visible | starts/stops any project; saves custom start commands and linked apps to `~/.config/personalui/projects.json` |
+| Environment | Login shell variables with the startup file line that sets each, PATH in order (missing, duplicate, shadowing), which runtime each command resolves to and who installed it, packages from Homebrew, npm global, pipx, uv, pyenv and rustup, and per project virtualenvs, env file key names and version pins | nothing; secret values are fetched one at a time with Reveal |
 | AGENTS.md | `~/.agents/AGENTS.md` | the file itself |
 | Skills | Every skill in `skills.customDirectories` | `skills.ignoredSkills` in `~/.omp/agent/config.yml` |
 | MCP | Servers from every config omp discovers | `disabledServers` in `~/.omp/agent/mcp.json` |
@@ -111,5 +113,15 @@ Config writes go through `yaml`'s `parseDocument`, so comments and key order in
 - Detection requires a visible host process associated with the project. A
   remote service, or a container without a host process in the project,
   cannot be inferred from its source folder; link an app or set a command.
+- The Environment tab reads an interactive login shell (`$SHELL -lic`) started
+  from a bare `HOME`/`USER` environment, so it shows what a new terminal gets
+  rather than the panel's own launchd environment. Values whose name has a
+  secret part (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`, …) and every value in a
+  project env file stay on the server until you click Reveal.
+- Version pins (`.nvmrc`, `.node-version`, `.python-version`, `.tool-versions`,
+  `engines.node`, `requires-python`, `go.mod`, `rust-toolchain`) are checked
+  against the project's own `.venv` Python when it has one, else the global
+  runtime. Package listings are cached for 5 minutes and runtimes for 1 minute;
+  Refresh rereads them.
 - `OMP_PANEL_GIT_DIR` overrides the projects root (default `~/git`);
   `OMP_PANEL_PROJECTS_JSON` overrides the project settings file.
