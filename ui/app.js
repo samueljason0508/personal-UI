@@ -43,8 +43,9 @@ for (const page of pages) {
 function show(id) {
 	const page = pages.find((p) => p.id === id) ?? pages[0];
 	if (current === page) return;
-	current?.hide?.();
+	const previous = current;
 	for (const [pid, root] of containers) root.hidden = pid !== page.id;
+	previous?.hide?.();
 	for (const item of nav.querySelectorAll(".nav-item")) item.classList.toggle("active", item.dataset.page === page.id);
 	$("#page-title").textContent = page.title;
 	$("#page-subtitle").textContent = page.subtitle;

@@ -91,6 +91,17 @@ same reason.
 - Commands run as their own `~/Library/LaunchAgents` job, same reasoning as
   the panel's own server: a plain background child would die with this server
   on its next restart. Output goes to a log the Log button shows live.
+- A project some LaunchAgent in `~/Library/LaunchAgents` already runs (its
+  plist names a path inside the folder) is switched through that agent:
+  off boots the job out, so a KeepAlive agent cannot respawn the process, and
+  on bootstraps it again. The plist stays, so the agent comes back at login.
+- Every start and stop opens a panel under the row showing each command the
+  panel ran with its exit code and output, then the project's own output.
+  A start is watched for 6 seconds; a project that exits with an error is
+  marked crashed (red banner, sidebar count, row callout) until it is started
+  again or dismissed. The Log button opens the full output, live.
+- Panel started jobs load from a plist in `$TMPDIR`, never
+  `~/Library/LaunchAgents`, so nothing the panel starts reruns at login.
 - Turning a project off stops it however it was started: the panel's launchd
   job is booted out, a linked app is asked to quit, and whatever still matches
   the project (a server started from a terminal, leftovers) gets SIGTERM, then

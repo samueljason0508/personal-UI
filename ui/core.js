@@ -73,19 +73,23 @@ export async function busy(el, work) {
 	}
 }
 
-export function openDrawer({ title, subtitle = "", body }) {
+/** Side panel for reading something long. `actions` are extra header buttons; returns the drawer element. */
+export function openDrawer({ title, subtitle = "", body, actions = [], wide = false }) {
 	closeDrawer();
 	const backdrop = document.createElement("div");
 	backdrop.className = "drawer-backdrop";
 	const drawer = document.createElement("div");
-	drawer.className = "drawer";
-	drawer.innerHTML = `<header><div class="grow"><div class="title">${esc(title)}</div>
-		<div class="muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(subtitle)}</div></div>
+	drawer.className = `drawer${wide ? " wide" : ""}`;
+	drawer.innerHTML = `<header><div class="grow"><div class="title">${title}</div>
+		<div class="muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-subtitle>${esc(subtitle)}</div></div>
+		<span data-actions style="display:flex;gap:6px"></span>
 		<button class="btn ghost" data-close>Close</button></header><div class="body"></div>`;
 	$(".body", drawer).append(body);
+	$("[data-actions]", drawer).append(...actions);
 	backdrop.addEventListener("click", closeDrawer);
 	$("[data-close]", drawer).addEventListener("click", closeDrawer);
 	document.body.append(backdrop, drawer);
+	return drawer;
 }
 
 export function closeDrawer() {

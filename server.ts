@@ -5,7 +5,7 @@ import { $ } from "bun";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
-import { globalEnv, packages, projectEnvs, revealGlobal, revealProject, runtimes } from "./env.ts";
+import { globalEnv, packages, projectEnvs, revealGlobal, revealProject, runtimes, tilde as tildePath } from "./env.ts";
 import { addServer, deleteServer, listMcp, MCP_CLIENTS, setClient, splitCommand, testServer, type McpClient, type McpDef } from "./mcp.ts";
 import { agentsTargets, coverProfile, deleteSkill, listSkills, readSkill, setSkillApp, setSkillEnabled, setSkillOmp, shareSkill, syncAgents, syncSkills, uncoveredProfiles } from "./skills.ts";
 import { listAccounts } from "./accounts.ts";
@@ -33,8 +33,8 @@ export interface PortRow {
 export interface ProjectRow {
 	name: string;
 	path: string;
-	/** What the switch starts: a shell command or an app path; null when nothing is known. */
-	launch: { kind: "command" | "app"; target: string; source: string } | null;
+	/** command: run by the panel; app: an installed .app; service: someone else's LaunchAgent (target is its label). */
+	launch: { kind: "command" | "app" | "service"; target: string; source: string } | null;
 	/** The saved per-project override, if any, so the editor can show it. */
 	override: ProjectOverride | null;
 	running: boolean;
@@ -46,6 +46,10 @@ export interface ProjectRow {
 	git: GitInfo | null;
 	/** Log written by a panel-started run, if one exists. */
 	log: string | null;
+	/** The panel started it and it exited with an error; stays until the next start or a stop. */
+	crash: { code: number; reason: string; at: number } | null;
+	/** The latest start or stop the panel ran, step by step. */
+	activity: Activity | null;
 }
 
 export interface ProjectOverride {
@@ -202,6 +206,15 @@ interface ProjectInfo {
 	override: ProjectOverride | null;
 	/** Installed .app that belongs to this project: linked by hand, or a Tauri productName. */
 	app: string | null;
+	/** A LaunchAgent in ~/Library/LaunchAgents that runs something from this folder. */
+	service: LaunchAgent | null;
+}
+
+interface LaunchAgent {
+	label: string;
+	plist: string;
+	log: string | null;
+	text: string;
 }
 
 interface ProcessInfo {
@@ -281,11 +294,13 @@ async function installedTauriApp(path: string): Promise<string | null> {
 	return null;
 }
 
-/** First match wins: a saved custom command, the linked app, package.json
- *  dev/start, a compose file, then a conventional start script. */
-async function detectLaunch(path: string, override: ProjectOverride | null, app: string | null): Promise<Launch | null> {
+/** First match wins: a saved custom command, the linked app, a LaunchAgent
+ *  that already runs it, package.json dev/start, a compose file, then a
+ *  conventional start script. */
+async function detectLaunch(path: string, override: ProjectOverride | null, app: string | null, service: LaunchAgent | null): Promise<Launch | null> {
 	if (override?.command) return { kind: "command", target: override.command, source: "custom" };
 	if (app) return { kind: "app", target: app, source: override?.app ? "custom" : "src-tauri" };
+	if (service) return { kind: "service", target: service.label, source: basename(service.plist) };
 	const raw = await readFile(join(path, "package.json"), "utf8").catch(() => null);
 	if (raw) {
 		try {
@@ -310,9 +325,10 @@ async function detectLaunch(path: string, override: ProjectOverride | null, app:
 /** Every visible directory under ~/git is a project, whether or not it has a launch command.
  *  Dot folders (`.metadata`, tool caches) are tool state, not projects. */
 async function findProjects(): Promise<ProjectInfo[]> {
-	const [entries, overrides] = await Promise.all([
+	const [entries, overrides, agents] = await Promise.all([
 		readdir(GIT_DIR, { withFileTypes: true }).catch(() => []),
 		readOverrides(),
+		userLaunchAgents(),
 	]);
 	const rows = await Promise.all(
 		entries
@@ -321,10 +337,46 @@ async function findProjects(): Promise<ProjectInfo[]> {
 				const path = join(GIT_DIR, entry.name);
 				const override = overrides[entry.name] ?? null;
 				const app = override?.app ?? (await installedTauriApp(path));
-				return { name: entry.name, path, override, app, launch: await detectLaunch(path, override, app) };
+				const service = agents.find((a) => a.text.includes(`<string>${path}/`) || a.text.includes(`<string>${path}</string>`)) ?? null;
+				return { name: entry.name, path, override, app, service, launch: await detectLaunch(path, override, app, service) };
 			}),
 	);
 	return rows.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * The user's own LaunchAgents, minus the panel's. One with KeepAlive brings
+ * its process straight back after a kill, so stopping a project it runs has
+ * to unload the job instead (Local-Uncensored-AI's llama-server is run by
+ * one). Binary plists are skipped; editors write XML.
+ */
+async function userLaunchAgents(): Promise<LaunchAgent[]> {
+	const dir = join(HOME, "Library/LaunchAgents");
+	const files = (await readdir(dir).catch(() => [])).filter((f) => f.endsWith(".plist") && !f.startsWith("dev.omp.panel."));
+	const agents = await Promise.all(files.map(async (file): Promise<LaunchAgent | null> => {
+		const text = await readFile(join(dir, file), "utf8").catch(() => "");
+		const label = text.match(/<key>Label<\/key>\s*<string>([^<]+)<\/string>/)?.[1];
+		if (!label) return null;
+		const log = text.match(/<key>Standard(?:Out|Error)Path<\/key>\s*<string>([^<]+)<\/string>/)?.[1] ?? null;
+		return { label, plist: join(dir, file), log, text };
+	}));
+	return agents.filter((a) => a !== null);
+}
+
+/** pid → label for every running job in the user's launchd domain. */
+async function launchdPids(): Promise<Map<number, string>> {
+	const out = await $`launchctl list`.nothrow().quiet().text();
+	const byPid = new Map<number, string>();
+	for (const line of out.split("\n")) {
+		const [pid, , label] = line.split("\t");
+		if (label && /^\d+$/.test(pid ?? "")) byPid.set(Number(pid), label);
+	}
+	return byPid;
+}
+
+/** Where a project's output goes: its own service's log, or the panel's run log. */
+function logPath(project: ProjectInfo): string {
+	return project.launch?.kind === "service" && project.service?.log ? project.service.log : projectLog(project.name);
 }
 
 /** Collect cwd and command evidence by PID instead of treating every open
@@ -437,14 +489,34 @@ async function gitInfo(path: string): Promise<GitInfo | null> {
 	return info;
 }
 
+/**
+ * Exit status of every panel-started job that is no longer running, from one
+ * `launchctl list`. A failed job stays loaded (KeepAlive is off, so it never
+ * reruns) precisely so its crash outlives the request that started it.
+ */
+async function exitedJobs(): Promise<Map<string, number>> {
+	const out = await $`launchctl list`.nothrow().quiet().text();
+	const exited = new Map<string, number>();
+	for (const line of out.split("\n")) {
+		const [pid, status, label] = line.split("\t");
+		if (pid === "-" && label?.startsWith(PROJECT_LABEL_PREFIX)) exited.set(label, Number(status));
+	}
+	return exited;
+}
+
 async function listApps(): Promise<ProjectRow[]> {
-	const [projects, processes, portsByPid, canonicalRoot] = await Promise.all([
-		findProjects(), listProjectProcesses(), listeningPortsByPid(), realpath(GIT_DIR),
+	const [projects, processes, portsByPid, canonicalRoot, exited] = await Promise.all([
+		findProjects(), listProjectProcesses(), listeningPortsByPid(), realpath(GIT_DIR), exitedJobs(),
 	]);
 	return Promise.all(projects.map(async (p): Promise<ProjectRow> => {
 		const matched = matchProcesses(p, processes, canonicalRoot);
-		const log = projectLog(p.name);
-		const [git, hasLog] = await Promise.all([gitInfo(p.path), exists(log)]);
+		const log = logPath(p);
+		const [git, logStat] = await Promise.all([gitInfo(p.path), stat(log).catch(() => null)]);
+		// Positive is an exit code; negative is a signal, which is how a stop ends a job.
+		const code = exited.get(PROJECT_LABEL_PREFIX + slug(p.name)) ?? 0;
+		const crash = code > 0 && matched.length === 0
+			? { code, reason: lastLogLines(await readFile(log, "utf8").catch(() => "")), at: logStat?.mtimeMs ?? Date.now() }
+			: null;
 		return {
 			name: p.name,
 			path: p.path,
@@ -455,13 +527,75 @@ async function listApps(): Promise<ProjectRow[]> {
 			processes: matched.map(({ pid, command }) => ({ pid, command })),
 			ports: [...new Set(matched.flatMap((m) => portsByPid.get(m.pid) ?? []))].sort((a, b) => a - b),
 			git,
-			log: hasLog ? log : null,
+			log: logStat ? log : null,
+			crash,
+			activity: activities.get(p.name) ?? null,
 		};
 	}));
 }
 
 function xmlEscape(text: string): string {
 	return text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+}
+
+// ---------------------------------------------------------------- activity
+
+/** One step of a start or stop, as the Projects page shows it. */
+export interface ActivityEntry {
+	at: number;
+	/** run: a command the panel ran, with its exit code and output. */
+	kind: "run" | "note" | "ok" | "error";
+	text: string;
+	code?: number;
+	output?: string;
+}
+
+export interface Activity {
+	action: "start" | "stop";
+	startedAt: number;
+	finishedAt: number | null;
+	ok: boolean | null;
+	entries: ActivityEntry[];
+}
+
+/** The latest start or stop per project, kept in memory so the page can follow it live. */
+const activities = new Map<string, Activity>();
+
+function shellQuote(args: string[]): string {
+	return args.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(" ");
+}
+
+/** Records what a start or stop does, step by step, as it happens. */
+class Journal {
+	constructor(private readonly activity: Activity) {}
+
+	note(text: string, kind: ActivityEntry["kind"] = "note"): void {
+		this.activity.entries.push({ at: Date.now(), kind, text });
+	}
+
+	async run(args: string[]) {
+		const result = await $`${args}`.nothrow().quiet();
+		const output = `${result.stdout.toString()}${result.stderr.toString()}`.trim();
+		this.activity.entries.push({ at: Date.now(), kind: "run", text: shellQuote(args), code: result.exitCode, output: output.slice(-4000) });
+		return result;
+	}
+}
+
+/** Run a start or stop with a fresh journal; the journal outlives a failure so the page can show it. */
+async function track(name: string, action: Activity["action"], work: (journal: Journal) => Promise<void>): Promise<void> {
+	const activity: Activity = { action, startedAt: Date.now(), finishedAt: null, ok: null, entries: [] };
+	activities.set(name, activity);
+	const journal = new Journal(activity);
+	try {
+		await work(journal);
+		activity.ok = true;
+	} catch (err) {
+		journal.note(err instanceof Error ? err.message : String(err), "error");
+		activity.ok = false;
+		throw err;
+	} finally {
+		activity.finishedAt = Date.now();
+	}
 }
 
 /**
@@ -471,22 +605,39 @@ function xmlEscape(text: string): string {
  * job-level stop takes the whole process tree with it. `zsh -l` gives the
  * command the same PATH a terminal would (Homebrew, pipx, uv).
  */
-async function startProject(project: ProjectInfo): Promise<void> {
+async function startProject(project: ProjectInfo, journal: Journal): Promise<void> {
 	const { name, path, launch } = project;
 	if (!launch) throw new Error(`${name} has no start command yet`);
+	const domain = `gui/${process.getuid!()}`;
 	if (launch.kind === "app") {
-		const result = await $`open ${launch.target}`.nothrow().quiet();
-		if (result.exitCode !== 0) throw new Error(`failed to open ${launch.target}: ${result.stderr.toString().trim()}`);
+		const result = await journal.run(["open", launch.target]);
+		if (result.exitCode !== 0) throw new Error(`failed to open ${launch.target}`);
+		journal.note(`Opened ${basename(launch.target)}`, "ok");
+		return;
+	}
+	if (launch.kind === "service" && project.service) {
+		journal.note(`${name} runs as the background service ${launch.target} (${tildePath(project.service.plist)})`);
+		// Unloaded (a previous Stop booted it out) needs bootstrap; loaded and idle needs a kick.
+		const boot = await journal.run(["launchctl", "bootstrap", domain, project.service.plist]);
+		if (boot.exitCode !== 0) await journal.run(["launchctl", "kickstart", `${domain}/${launch.target}`]);
+		await confirmStarted(name, `${domain}/${launch.target}`, logPath(project), journal);
 		return;
 	}
 	const label = PROJECT_LABEL_PREFIX + slug(name);
-	const domain = `gui/${process.getuid!()}`;
-	await $`launchctl bootout ${domain}/${label}`.nothrow().quiet();
+	if ((await $`launchctl print ${domain}/${label}`.nothrow().quiet()).exitCode === 0) {
+		journal.note("Unloading the previous run first");
+		await journal.run(["launchctl", "bootout", `${domain}/${label}`]);
+	}
 
-	const plistPath = join(HOME, "Library/LaunchAgents", `${label}.plist`);
+	// Outside ~/Library/LaunchAgents on purpose: a plist there would rerun the
+	// project at every login. bootstrap only needs the file to load the job.
+	const plistPath = join(tmpdir(), `${label}.plist`);
 	const log = projectLog(name);
 	// launchd writes from offset 0 without truncating, so clear the previous run first.
 	await writeFile(log, "", "utf8");
+	const command = await prepareCommand(project, launch.target);
+	if (command !== launch.target) journal.note(`Prepared: ${command}`);
+	journal.note(`Running in ${tildePath(path)}: zsh -lc ${shellQuote([command])}`);
 	await mkdir(dirname(plistPath), { recursive: true });
 	await writeFile(
 		plistPath,
@@ -496,7 +647,7 @@ async function startProject(project: ProjectInfo): Promise<void> {
 <dict>
 	<key>Label</key><string>${label}</string>
 	<key>ProgramArguments</key>
-	<array><string>/bin/zsh</string><string>-lc</string><string>${xmlEscape(await prepareCommand(project, launch.target))}</string></array>
+	<array><string>/bin/zsh</string><string>-lc</string><string>${xmlEscape(command)}</string></array>
 	<key>WorkingDirectory</key><string>${xmlEscape(path)}</string>
 	<key>EnvironmentVariables</key>
 	<dict>
@@ -513,9 +664,9 @@ async function startProject(project: ProjectInfo): Promise<void> {
 `,
 		"utf8",
 	);
-	const result = await $`launchctl bootstrap ${domain} ${plistPath}`.nothrow().quiet();
-	if (result.exitCode !== 0) throw new Error(`failed to start ${name}: ${result.stderr.toString().trim()}`);
-	await confirmStarted(name, `${domain}/${label}`, log);
+	const result = await journal.run(["launchctl", "bootstrap", domain, plistPath]);
+	if (result.exitCode !== 0) throw new Error(`launchd refused to start ${name}`);
+	await confirmStarted(name, `${domain}/${label}`, log, journal);
 }
 
 /**
@@ -540,17 +691,21 @@ async function prepareCommand(project: ProjectInfo, command: string): Promise<st
  * .env value, missing package), and the switch must say so instead of
  * quietly flipping back off on the next refresh.
  */
-async function confirmStarted(name: string, job: string, log: string): Promise<void> {
+async function confirmStarted(name: string, job: string, log: string, journal: Journal): Promise<void> {
+	journal.note("Watching it for 6 seconds to make sure it stays up");
 	for (let waited = 0; waited < 6000; waited += 500) {
 		await Bun.sleep(500);
 		const info = await $`launchctl print ${job}`.nothrow().quiet();
 		const out = info.stdout.toString();
 		if (info.exitCode === 0 && /\bstate = running\b/.test(out)) continue;
 		const code = out.match(/last exit code = (\d+)/)?.[1];
-		if (code === "0") return; // finished cleanly, e.g. a script that hands off to a daemon
-		await $`launchctl bootout ${job}`.nothrow().quiet();
+		if (code === "0") {
+			journal.note(`${name} finished on its own with exit code 0`, "ok");
+			return;
+		}
 		throw new Error(`${name} stopped right after starting${code ? ` (exit ${code})` : ""}: ${lastLogLines(await readFile(log, "utf8").catch(() => ""))}`);
 	}
+	journal.note(`${name} is running`, "ok");
 }
 
 /** The few log lines that say why a start failed: the last error line and what follows it. */
@@ -569,42 +724,65 @@ function lastLogLines(text: string): string {
  * still matches the project afterwards (servers started from a terminal,
  * leftovers) gets SIGTERM, then SIGKILL.
  */
-async function stopProject(project: ProjectInfo): Promise<void> {
+async function stopProject(project: ProjectInfo, journal: Journal): Promise<void> {
 	const remaining = async () => {
 		const [processes, canonicalRoot] = await Promise.all([listProjectProcesses(), realpath(GIT_DIR)]);
 		return matchProcesses(project, processes, canonicalRoot);
 	};
+	const describe = (list: ProcessInfo[]) => list.map((p) => `${p.command} (PID ${p.pid})`).join(", ");
 	const before = await remaining();
 	if (before.some((p) => p.pid === process.pid)) {
 		throw new Error("refusing to stop the panel itself");
 	}
+	journal.note(before.length ? `Running now: ${describe(before)}` : "Nothing from this folder is running");
 
-	const label = PROJECT_LABEL_PREFIX + slug(project.name);
-	const bootout = await $`launchctl bootout gui/${process.getuid!()}/${label}`.nothrow().quiet();
-	let graceful = bootout.exitCode === 0;
+	// Unload whatever launchd job runs these processes. A KeepAlive agent
+	// (the project's own service, or the panel's job) would otherwise respawn
+	// the process the moment it is killed, so the switch could never stay off.
+	const domain = `gui/${process.getuid!()}`;
+	const owners = await launchdPids();
+	const jobs = new Set<string>();
+	const panelJob = PROJECT_LABEL_PREFIX + slug(project.name);
+	if ((await $`launchctl print ${domain}/${panelJob}`.nothrow().quiet()).exitCode === 0) jobs.add(panelJob);
+	if (project.service) jobs.add(project.service.label);
+	for (const p of before) {
+		const label = owners.get(p.pid);
+		if (label && !label.startsWith("com.apple.") && !label.startsWith("application.")) {
+			if (!jobs.has(label)) journal.note(`${p.command} (PID ${p.pid}) is run by the launchd job ${label}, which restarts it if it is only killed`);
+			jobs.add(label);
+		}
+	}
+	let graceful = false;
+	for (const label of jobs) graceful = (await journal.run(["launchctl", "bootout", `${domain}/${label}`])).exitCode === 0 || graceful;
 	// Only ask a running app to quit: AppleScript may launch one that is not.
 	const { app } = project;
 	if (app && before.some((p) => insideProject(p.executable, app))) {
-		const quit = await $`osascript -e ${`quit application ${JSON.stringify(app)}`}`.nothrow().quiet();
+		const quit = await journal.run(["osascript", "-e", `quit application ${JSON.stringify(app)}`]);
 		graceful ||= quit.exitCode === 0;
 	}
 
 	let left = await remaining();
+	if (graceful && left.length) journal.note(`Waiting up to 3s for ${describe(left)} to exit`);
 	for (let i = 0; graceful && left.length > 0 && i < 12; i++) {
 		await Bun.sleep(250);
 		left = await remaining();
 	}
+	if (left.length) journal.note(`Sending SIGTERM (then SIGKILL after 3s) to ${describe(left)}`);
 	const results = await Promise.all(left.map((p) => killProcess(p.pid)));
+	left.forEach((p, i) => journal.note(`${p.command} (PID ${p.pid}): ${results[i]!.signal}, ${results[i]!.note}`, results[i]!.alive ? "error" : "note"));
 	const survivors = left.filter((_, i) => results[i]!.alive);
-	if (survivors.length > 0) {
-		throw new Error(`could not stop ${survivors.map((p) => `${p.command} (PID ${p.pid})`).join(", ")}`);
-	}
+	if (survivors.length > 0) throw new Error(`could not stop ${describe(survivors)}`);
+	// A respawn shows up as a new PID a moment later; say so instead of claiming success.
+	await Bun.sleep(700);
+	const back = await remaining();
+	if (back.length) throw new Error(`${describe(back)} came straight back; something outside the panel restarts it`);
+	journal.note(`${project.name} is stopped`, "ok");
 }
 
-/** Last lines of a panel-started run's output. */
-async function readProjectLog(name: string): Promise<string> {
-	const text = await readFile(projectLog(name), "utf8").catch(() => "");
-	return text.split("\n").slice(-300).join("\n");
+/** Last lines of a project's output. */
+async function readProjectLog(path: string): Promise<string> {
+	const text = await readFile(path, "utf8").catch(() => "");
+	return text.split("\n").slice(-2000).join("\n");
 }
 
 async function openProject(project: ProjectInfo, target: "finder" | "editor"): Promise<void> {
@@ -668,9 +846,12 @@ const server = Bun.serve({
 					if (body.enabled && !project.launch) {
 						return json({ error: `${name} has no start command yet` }, 400);
 					}
-					await (body.enabled ? startProject(project) : stopProject(project));
+					await track(name, body.enabled ? "start" : "stop", (journal) =>
+						body.enabled ? startProject(project, journal) : stopProject(project, journal));
 					return json({ ok: true });
 				}
+
+				if (path === "/api/apps/activity") return json(activities.get(name) ?? null);
 
 				if (path === "/api/apps/override" && req.method === "POST") {
 					const command = typeof body.command === "string" ? body.command.trim() : "";
@@ -682,7 +863,11 @@ const server = Bun.serve({
 					return json({ ok: true });
 				}
 
-				if (path === "/api/apps/log") return json({ text: await readProjectLog(name) });
+				if (path === "/api/apps/log") {
+					const log = logPath(project);
+					const info = await stat(log).catch(() => null);
+					return json({ text: await readProjectLog(log), path: log, at: info?.mtimeMs ?? null });
+				}
 
 				if (path === "/api/apps/open" && req.method === "POST") {
 					if (body.target !== "finder" && body.target !== "editor") {

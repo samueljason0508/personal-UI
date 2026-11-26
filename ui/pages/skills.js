@@ -163,7 +163,7 @@ export default {
 				if (!doc) return;
 				const pre = document.createElement("pre");
 				pre.textContent = doc.content;
-				openDrawer({ title: name, subtitle: tilde(doc.path), body: pre });
+				openDrawer({ title: esc(name), subtitle: tilde(doc.path), body: pre });
 			}
 		});
 	},
