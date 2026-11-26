@@ -88,7 +88,7 @@ same reason.
   Command editor instead. Command buttons set a per-project start command
   (`zsh -lc` inside the folder) or link an installed `.app`; clearing both goes
   back to auto detection.
-- Commands run as their own `~/Library/LaunchAgents` job, same reasoning as
+- Commands run as their own launchd job, same reasoning as
   the panel's own server: a plain background child would die with this server
   on its next restart. Output goes to a log the Log button shows live.
 - A project some LaunchAgent in `~/Library/LaunchAgents` already runs (its
