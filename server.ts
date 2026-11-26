@@ -1,16 +1,19 @@
-// omp-panel: local control panel for listening ports, AGENTS.md, skills and MCP servers.
-// Binds loopback only. Every mutation writes the same files omp itself reads.
+// personalui: local control panel for listening ports, ~/git projects, AGENTS.md, skills and MCP servers.
+// Binds loopback only. omp settings are written to the same files omp itself
+// reads; the panel's own per-project settings live in PROJECTS_JSON.
 import { $ } from "bun";
 import { Document, parse, parseDocument } from "yaml";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 
 const HOME = homedir();
 const CONFIG_YML = join(HOME, ".omp/agent/config.yml");
 const MCP_JSON = join(HOME, ".omp/agent/mcp.json");
 const AGENTS_MD = join(HOME, ".agents/AGENTS.md");
 const GIT_DIR = process.env.OMP_PANEL_GIT_DIR ?? join(HOME, "git");
+/** The panel's own per-project settings (custom start commands, linked apps). */
+const PROJECTS_JSON = process.env.OMP_PANEL_PROJECTS_JSON ?? join(HOME, ".config/personalui/projects.json");
 const PORT = Number(process.env.OMP_PANEL_PORT ?? 8777);
 
 export interface PortRow {
@@ -25,9 +28,31 @@ export interface PortRow {
 export interface ProjectRow {
 	name: string;
 	path: string;
-	/** Package manager picked from the lockfile: `bun run dev`, not just `dev`. */
-	command: string;
+	/** What the switch starts: a shell command or an app path; null when nothing is known. */
+	launch: { kind: "command" | "app"; target: string; source: string } | null;
+	/** The saved per-project override, if any, so the editor can show it. */
+	override: ProjectOverride | null;
 	running: boolean;
+	/** True when one of the matched processes is this panel, which must not be stopped from itself. */
+	self: boolean;
+	processes: { pid: number; command: string }[];
+	/** TCP ports the matched processes listen on. */
+	ports: number[];
+	git: GitInfo | null;
+	/** Log written by a panel-started run, if one exists. */
+	log: string | null;
+}
+
+export interface ProjectOverride {
+	command?: string;
+	app?: string;
+}
+
+export interface GitInfo {
+	branch: string;
+	changes: number;
+	ahead: number;
+	behind: number;
 }
 
 export interface SkillRow {
@@ -90,7 +115,7 @@ function configStringList(doc: Document, section: string, key: string): string[]
 /** pid -> value, from `ps -A -o pid=,<field>=`. The value may contain spaces,
  *  so only the leading pid is split off. */
 async function psField(field: "comm" | "command"): Promise<Map<number, string>> {
-	const out = await $`ps -A -o pid=,${field}=`.nothrow().text();
+	const out = await $`ps -A -o pid=,${field}=`.cwd("/").text();
 	const byPid = new Map<number, string>();
 	for (const line of out.split("\n")) {
 		const match = line.trim().match(/^(\d+)\s+(.*)$/);
@@ -192,108 +217,299 @@ async function killProcess(pid: number): Promise<KillResult> {
 const PROJECT_LABEL_PREFIX = "dev.omp.panel.project.";
 
 type PackageManager = "bun" | "pnpm" | "yarn" | "npm";
+type Launch = NonNullable<ProjectRow["launch"]>;
 
 interface ProjectInfo {
 	name: string;
 	path: string;
-	script: "dev" | "start";
-	pm: PackageManager;
+	launch: Launch | null;
+	override: ProjectOverride | null;
+	/** Installed .app that belongs to this project: linked by hand, or a Tauri productName. */
+	app: string | null;
 }
+
+interface ProcessInfo {
+	pid: number;
+	executable: string;
+	command: string;
+	argv: string;
+	cwd: string;
+}
+
+/** Conventional files that mean "run this folder", checked after package.json. */
+const COMPOSE_FILES = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"];
+const START_SCRIPTS = ["start.sh", "run.sh", "dev.sh"];
 
 /** LaunchAgent-label-safe slug for a project's directory name. */
 function slug(name: string): string {
 	return name.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase();
 }
 
-/** Resolve a binary a backgrounded LaunchAgent's bare PATH
- *  (`/usr/bin:/bin:/usr/sbin:/sbin`) would not find, same reasoning as the
- *  `omp-panel.app` launcher's own bun lookup. */
-async function resolveBin(name: string): Promise<string | undefined> {
-	for (const dir of ["/opt/homebrew/bin", "/usr/local/bin"]) {
-		if (await stat(join(dir, name)).catch(() => null)) return join(dir, name);
-	}
-	const out = await $`command -v ${name}`.nothrow().text();
-	return out.trim() || undefined;
+function projectLog(name: string): string {
+	return join(tmpdir(), `omp-panel-project-${slug(name)}.log`);
+}
+
+async function exists(path: string): Promise<boolean> {
+	return (await stat(path).catch(() => null)) !== null;
 }
 
 /** Picks a package manager from the lockfile actually checked in, so
  *  starting a project does not silently install with the wrong one. */
 async function detectPackageManager(dir: string): Promise<PackageManager> {
-	if (await stat(join(dir, "bun.lock")).catch(() => null)) return "bun";
-	if (await stat(join(dir, "bun.lockb")).catch(() => null)) return "bun";
-	if (await stat(join(dir, "pnpm-lock.yaml")).catch(() => null)) return "pnpm";
-	if (await stat(join(dir, "yarn.lock")).catch(() => null)) return "yarn";
+	if (await exists(join(dir, "bun.lock"))) return "bun";
+	if (await exists(join(dir, "bun.lockb"))) return "bun";
+	if (await exists(join(dir, "pnpm-lock.yaml"))) return "pnpm";
+	if (await exists(join(dir, "yarn.lock"))) return "yarn";
 	return "npm";
 }
 
-/** Every `~/git` entry that is a git repo with a `dev` or `start` script -
- *  the two conventional names for "run this locally". */
-async function findRunnableProjects(): Promise<ProjectInfo[]> {
-	const entries = await readdir(GIT_DIR, { withFileTypes: true }).catch(() => []);
+async function readOverrides(): Promise<Record<string, ProjectOverride>> {
+	const raw = await readFile(PROJECTS_JSON, "utf8").catch(() => null);
+	if (!raw) return {};
+	const overrides: Record<string, ProjectOverride> = {};
+	for (const [name, value] of Object.entries(asRecord(JSON.parse(raw)) ?? {})) {
+		const entry = asRecord(value);
+		const override: ProjectOverride = {};
+		if (typeof entry?.command === "string" && entry.command.trim()) override.command = entry.command.trim();
+		if (typeof entry?.app === "string" && entry.app.trim()) override.app = entry.app.trim();
+		if (override.command || override.app) overrides[name] = override;
+	}
+	return overrides;
+}
+
+async function writeOverride(name: string, override: ProjectOverride): Promise<void> {
+	const overrides = await readOverrides();
+	if (override.command || override.app) overrides[name] = override;
+	else delete overrides[name];
+	await mkdir(dirname(PROJECTS_JSON), { recursive: true });
+	await writeFile(PROJECTS_JSON, `${JSON.stringify(overrides, null, "\t")}\n`, "utf8");
+}
+
+/** A Tauri project declares the name its built app installs under, which is
+ *  real identity rather than a guess from the folder name. */
+async function installedTauriApp(path: string): Promise<string | null> {
+	const raw = await readFile(join(path, "src-tauri/tauri.conf.json"), "utf8").catch(() => null);
+	if (!raw) return null;
+	let productName: unknown;
+	try {
+		const conf = asRecord(JSON.parse(raw));
+		productName = conf?.productName ?? asRecord(conf?.package)?.productName;
+	} catch {
+		return null;
+	}
+	if (typeof productName !== "string") return null;
+	for (const dir of ["/Applications", join(HOME, "Applications")]) {
+		const app = join(dir, `${productName}.app`);
+		if (await exists(app)) return app;
+	}
+	return null;
+}
+
+/** First match wins: a saved custom command, the linked app, package.json
+ *  dev/start, a compose file, then a conventional start script. */
+async function detectLaunch(path: string, override: ProjectOverride | null, app: string | null): Promise<Launch | null> {
+	if (override?.command) return { kind: "command", target: override.command, source: "custom" };
+	if (app) return { kind: "app", target: app, source: override?.app ? "custom" : "src-tauri" };
+	const raw = await readFile(join(path, "package.json"), "utf8").catch(() => null);
+	if (raw) {
+		try {
+			const scripts = asRecord(asRecord(JSON.parse(raw))?.scripts);
+			const script = scripts?.dev ? "dev" : scripts?.start ? "start" : undefined;
+			if (script) {
+				return { kind: "command", target: `${await detectPackageManager(path)} run ${script}`, source: "package.json" };
+			}
+		} catch {
+			// A malformed package file must not hide the other launch signals.
+		}
+	}
+	for (const file of COMPOSE_FILES) {
+		if (await exists(join(path, file))) return { kind: "command", target: "docker compose up", source: file };
+	}
+	for (const file of START_SCRIPTS) {
+		if (await exists(join(path, file))) return { kind: "command", target: `bash ${file}`, source: file };
+	}
+	return null;
+}
+
+/** Every direct directory under ~/git is a project, whether or not it has a launch command. */
+async function findProjects(): Promise<ProjectInfo[]> {
+	const [entries, overrides] = await Promise.all([
+		readdir(GIT_DIR, { withFileTypes: true }).catch(() => []),
+		readOverrides(),
+	]);
 	const rows = await Promise.all(
 		entries
 			.filter((e) => e.isDirectory())
-			.map(async (entry): Promise<ProjectInfo | null> => {
+			.map(async (entry): Promise<ProjectInfo> => {
 				const path = join(GIT_DIR, entry.name);
-				const isRepo = await stat(join(path, ".git")).catch(() => null);
-				if (!isRepo) return null;
-				const raw = await readFile(join(path, "package.json"), "utf8").catch(() => null);
-				if (!raw) return null;
-				const scripts = asRecord(asRecord(JSON.parse(raw))?.scripts);
-				const script = scripts?.dev ? "dev" : scripts?.start ? "start" : undefined;
-				if (!script) return null;
-				return { name: entry.name, path, script, pm: await detectPackageManager(path) };
+				const override = overrides[entry.name] ?? null;
+				const app = override?.app ?? (await installedTauriApp(path));
+				return { name: entry.name, path, override, app, launch: await detectLaunch(path, override, app) };
 			}),
 	);
-	return rows.filter((r): r is ProjectInfo => r !== null).sort((a, b) => a.name.localeCompare(b.name));
+	return rows.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** Every running process's working directory, from `lsof -d cwd`. A
- *  project's dev server is matched on cwd (where `npm run dev` et al.
- *  actually execute) rather than argv, since the bundler binary itself
- *  rarely has the project path in it. */
-async function listCwds(): Promise<string[]> {
-	const out = await $`lsof -a -d cwd -n -P`.nothrow().text();
-	const dirs: string[] = [];
-	for (const line of out.split("\n").slice(1)) {
-		const f = line.trim().split(/\s+/);
-		if (f.length < 9) continue;
-		dirs.push(f.slice(8).join(" "));
+/** Collect cwd and command evidence by PID instead of treating every open
+ *  terminal directory as a running app. Machine-readable lsof preserves spaces. */
+async function listProjectProcesses(): Promise<ProcessInfo[]> {
+	const [out, executables, argvs] = await Promise.all([
+		$`lsof -a -d cwd -n -P -Fpn`.cwd("/").text(),
+		psField("comm"),
+		psField("command"),
+	]);
+	const cwds = new Map<number, string>();
+	let pid = 0;
+	for (const line of out.split("\n")) {
+		if (line.startsWith("p")) pid = Number(line.slice(1));
+		else if (line.startsWith("n") && pid) cwds.set(pid, line.slice(1));
 	}
-	return dirs;
-}
-
-async function listApps(): Promise<ProjectRow[]> {
-	const [projects, cwds] = await Promise.all([findRunnableProjects(), listCwds()]);
-	return projects.map((p) => ({
-		name: p.name,
-		path: p.path,
-		command: `${p.pm} run ${p.script}`,
-		running: cwds.some((c) => c === p.path || c.startsWith(`${p.path}/`)),
+	return [...executables].map(([pid, executable]) => ({
+		pid,
+		executable,
+		command: basename(executable).replace(/^-/, ""),
+		argv: argvs.get(pid) ?? "",
+		cwd: cwds.get(pid) ?? "",
 	}));
 }
 
+/** pid -> listening TCP ports. lsof exits 1 when nothing listens. */
+async function listeningPortsByPid(): Promise<Map<number, number[]>> {
+	const out = await $`lsof -nP -iTCP -sTCP:LISTEN -Fpn`.cwd("/").nothrow().text();
+	const byPid = new Map<number, number[]>();
+	let pid = 0;
+	for (const line of out.split("\n")) {
+		if (line.startsWith("p")) pid = Number(line.slice(1));
+		const port = line.startsWith("n") ? Number(line.match(/:(\d+)$/)?.[1]) : NaN;
+		if (!pid || !Number.isFinite(port)) continue;
+		const ports = byPid.get(pid) ?? [];
+		if (!ports.includes(port)) ports.push(port);
+		byPid.set(pid, ports);
+	}
+	return byPid;
+}
+
+/** Sitting in a project folder is not running it: shells, agents, editors
+ *  and pagers only count when their argv names the project. */
+const CWD_IGNORED: Record<string, true> = {
+	sh: true, bash: true, zsh: true, fish: true, dash: true, ksh: true, csh: true, tcsh: true,
+	omp: true, claude: true, codex: true, gemini: true, "cursor-agent": true,
+	vi: true, vim: true, nvim: true, nano: true, emacs: true, less: true, man: true,
+	git: true, lazygit: true, ssh: true, top: true, htop: true, btop: true, tail: true, watch: true,
+};
+const TERMINAL_HOSTS: Record<string, true> = { tmux: true, screen: true };
+
+function insideProject(path: string, root: string): boolean {
+	return path === root || path.startsWith(`${root}/`);
+}
+
+/** Match complete absolute project paths, not similarly named siblings.
+ *  ps prints argv as text, so match against the known root without splitting spaces. */
+function mentionsProject(argv: string, root: string): boolean {
+	const prefix = `${root}/`;
+	let offset = argv.indexOf(prefix);
+	while (offset !== -1) {
+		const before = offset === 0 ? "" : argv[offset - 1]!;
+		if (!before || /[\s"'=]/.test(before)) return true;
+		offset = argv.indexOf(prefix, offset + prefix.length);
+	}
+	return false;
+}
+
+function matchProcesses(project: ProjectInfo, processes: ProcessInfo[], canonicalRoot: string): ProcessInfo[] {
+	const roots = [project.path, join(canonicalRoot, project.name)];
+	return processes
+		.filter((proc) =>
+			!Object.hasOwn(TERMINAL_HOSTS, proc.command) && (
+				(project.app !== null && insideProject(proc.executable, project.app)) ||
+				roots.some((root) =>
+					(!Object.hasOwn(CWD_IGNORED, proc.command) && insideProject(proc.cwd, root)) ||
+					insideProject(proc.executable, root) ||
+					mentionsProject(proc.argv, root),
+				)
+			),
+		)
+		.sort((a, b) => a.pid - b.pid);
+}
+
+/** `git status` per repo is the slowest part of a scan, so reuse the last
+ *  answer until HEAD or the index moves, or it is 30s old. `--no-optional-locks`
+ *  keeps status from rewriting the index and invalidating its own cache key. */
+const gitCache = new Map<string, { key: string; at: number; info: GitInfo }>();
+async function gitInfo(path: string): Promise<GitInfo | null> {
+	const [head, index] = await Promise.all([
+		stat(join(path, ".git/HEAD")).catch(() => null),
+		stat(join(path, ".git/index")).catch(() => null),
+	]);
+	if (!head) return null;
+	const key = `${head.mtimeMs}:${index?.mtimeMs ?? 0}`;
+	const cached = gitCache.get(path);
+	if (cached && cached.key === key && Date.now() - cached.at < 30_000) return cached.info;
+	const result = await $`git --no-optional-locks -C ${path} status --porcelain=v2 --branch`.cwd("/").nothrow().quiet();
+	if (result.exitCode !== 0) return null;
+	const info: GitInfo = { branch: "", changes: 0, ahead: 0, behind: 0 };
+	for (const line of result.stdout.toString().split("\n")) {
+		if (line.startsWith("# branch.head ")) info.branch = line.slice(14);
+		else if (line.startsWith("# branch.ab ")) {
+			const [ahead, behind] = line.slice(12).split(" ").map((n) => Math.abs(Number(n)));
+			info.ahead = ahead ?? 0;
+			info.behind = behind ?? 0;
+		} else if (line && !line.startsWith("#")) info.changes++;
+	}
+	gitCache.set(path, { key, at: Date.now(), info });
+	return info;
+}
+
+async function listApps(): Promise<ProjectRow[]> {
+	const [projects, processes, portsByPid, canonicalRoot] = await Promise.all([
+		findProjects(), listProjectProcesses(), listeningPortsByPid(), realpath(GIT_DIR),
+	]);
+	return Promise.all(projects.map(async (p): Promise<ProjectRow> => {
+		const matched = matchProcesses(p, processes, canonicalRoot);
+		const log = projectLog(p.name);
+		const [git, hasLog] = await Promise.all([gitInfo(p.path), exists(log)]);
+		return {
+			name: p.name,
+			path: p.path,
+			launch: p.launch,
+			override: p.override,
+			running: matched.length > 0,
+			self: matched.some((m) => m.pid === process.pid),
+			processes: matched.map(({ pid, command }) => ({ pid, command })),
+			ports: [...new Set(matched.flatMap((m) => portsByPid.get(m.pid) ?? []))].sort((a, b) => a - b),
+			git,
+			log: hasLog ? log : null,
+		};
+	}));
+}
+
+function xmlEscape(text: string): string {
+	return text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+}
+
 /**
- * Start and stop both go through a dedicated LaunchAgent per project, the
- * same mechanism the panel's own server uses for itself: a plain
- * backgrounded child would share this server's own job and die the next
- * time it restarts, and launchd's job-level stop also takes the whole
- * process tree with it, so a bundler's child processes do not leak behind
- * the way a bare `kill` on just the top pid would.
+ * Commands run in a dedicated LaunchAgent per project, the same mechanism the
+ * panel's own server uses for itself: a plain backgrounded child would share
+ * this server's job and die the next time it restarts, and launchd's
+ * job-level stop takes the whole process tree with it. `zsh -l` gives the
+ * command the same PATH a terminal would (Homebrew, pipx, uv).
  */
-async function setAppRunning(name: string, running: boolean): Promise<void> {
+async function startProject(project: ProjectInfo): Promise<void> {
+	const { name, path, launch } = project;
+	if (!launch) throw new Error(`${name} has no start command yet; set one with Command`);
+	if (launch.kind === "app") {
+		const result = await $`open ${launch.target}`.nothrow().quiet();
+		if (result.exitCode !== 0) throw new Error(`failed to open ${launch.target}: ${result.stderr.toString().trim()}`);
+		return;
+	}
 	const label = PROJECT_LABEL_PREFIX + slug(name);
 	const domain = `gui/${process.getuid!()}`;
-	await $`launchctl bootout ${domain}/${label}`.nothrow();
-	if (!running) return;
-
-	const project = (await findRunnableProjects()).find((p) => p.name === name);
-	if (!project) throw new Error(`unknown project ${name}`);
-	const bin = await resolveBin(project.pm);
-	if (!bin) throw new Error(`${project.pm} not found (checked /opt/homebrew/bin, /usr/local/bin, PATH)`);
+	await $`launchctl bootout ${domain}/${label}`.nothrow().quiet();
 
 	const plistPath = join(HOME, "Library/LaunchAgents", `${label}.plist`);
-	const log = join(tmpdir(), `omp-panel-project-${slug(name)}.log`);
+	const log = projectLog(name);
+	// launchd writes from offset 0 without truncating, so clear the previous run first.
+	await writeFile(log, "", "utf8");
 	await mkdir(dirname(plistPath), { recursive: true });
 	await writeFile(
 		plistPath,
@@ -303,8 +519,8 @@ async function setAppRunning(name: string, running: boolean): Promise<void> {
 <dict>
 	<key>Label</key><string>${label}</string>
 	<key>ProgramArguments</key>
-	<array><string>${bin}</string><string>run</string><string>${project.script}</string></array>
-	<key>WorkingDirectory</key><string>${project.path}</string>
+	<array><string>/bin/zsh</string><string>-lc</string><string>${xmlEscape(launch.target)}</string></array>
+	<key>WorkingDirectory</key><string>${xmlEscape(path)}</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
@@ -313,15 +529,69 @@ async function setAppRunning(name: string, running: boolean): Promise<void> {
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><false/>
 	<key>ProcessType</key><string>Interactive</string>
-	<key>StandardOutPath</key><string>${log}</string>
-	<key>StandardErrorPath</key><string>${log}</string>
+	<key>StandardOutPath</key><string>${xmlEscape(log)}</string>
+	<key>StandardErrorPath</key><string>${xmlEscape(log)}</string>
 </dict>
 </plist>
 `,
 		"utf8",
 	);
-	const result = await $`launchctl bootstrap ${domain} ${plistPath}`.nothrow();
+	const result = await $`launchctl bootstrap ${domain} ${plistPath}`.nothrow().quiet();
 	if (result.exitCode !== 0) throw new Error(`failed to start ${name}: see ${log}`);
+}
+
+/**
+ * Stops the project however it was started. Graceful first: the panel's own
+ * launchd job is booted out and a linked app is asked to quit. Whatever
+ * still matches the project afterwards (servers started from a terminal,
+ * leftovers) gets SIGTERM, then SIGKILL.
+ */
+async function stopProject(project: ProjectInfo): Promise<void> {
+	const remaining = async () => {
+		const [processes, canonicalRoot] = await Promise.all([listProjectProcesses(), realpath(GIT_DIR)]);
+		return matchProcesses(project, processes, canonicalRoot);
+	};
+	const before = await remaining();
+	if (before.some((p) => p.pid === process.pid)) {
+		throw new Error("refusing to stop the panel itself");
+	}
+
+	const label = PROJECT_LABEL_PREFIX + slug(project.name);
+	const bootout = await $`launchctl bootout gui/${process.getuid!()}/${label}`.nothrow().quiet();
+	let graceful = bootout.exitCode === 0;
+	// Only ask a running app to quit: AppleScript may launch one that is not.
+	const { app } = project;
+	if (app && before.some((p) => insideProject(p.executable, app))) {
+		const quit = await $`osascript -e ${`quit application ${JSON.stringify(app)}`}`.nothrow().quiet();
+		graceful ||= quit.exitCode === 0;
+	}
+
+	let left = await remaining();
+	for (let i = 0; graceful && left.length > 0 && i < 12; i++) {
+		await Bun.sleep(250);
+		left = await remaining();
+	}
+	const results = await Promise.all(left.map((p) => killProcess(p.pid)));
+	const survivors = left.filter((_, i) => results[i]!.alive);
+	if (survivors.length > 0) {
+		throw new Error(`could not stop ${survivors.map((p) => `${p.command} (PID ${p.pid})`).join(", ")}`);
+	}
+}
+
+/** Last lines of a panel-started run's output. */
+async function readProjectLog(name: string): Promise<string> {
+	const text = await readFile(projectLog(name), "utf8").catch(() => "");
+	return text.split("\n").slice(-300).join("\n");
+}
+
+async function openProject(project: ProjectInfo, target: "finder" | "editor"): Promise<void> {
+	let args = [project.path];
+	if (target === "editor") {
+		const editor = (await exists("/Applications/Cursor.app")) ? "Cursor" : "Visual Studio Code";
+		args = ["-a", editor, project.path];
+	}
+	const result = await $`open ${args}`.nothrow().quiet();
+	if (result.exitCode !== 0) throw new Error(result.stderr.toString().trim() || `failed to open ${project.name}`);
 }
 
 // ------------------------------------------------------------------- skills
@@ -535,13 +805,42 @@ const server = Bun.serve({
 
 			if (path === "/api/apps") return json(await listApps());
 
-			if (path === "/api/apps/toggle" && req.method === "POST") {
-				const body = asRecord(await req.json()) ?? {};
-				if (typeof body.name !== "string" || typeof body.enabled !== "boolean") {
-					return json({ error: "name and enabled required" }, 400);
+			if (path.startsWith("/api/apps/")) {
+				const body = req.method === "POST" ? (asRecord(await req.json()) ?? {}) : {};
+				const name = req.method === "POST" ? body.name : new URL(req.url).searchParams.get("name");
+				if (typeof name !== "string") return json({ error: "name required" }, 400);
+				// Only names the scan itself found, so a request cannot point outside ~/git.
+				const project = (await findProjects()).find((p) => p.name === name);
+				if (!project) return json({ error: `no project named ${name}` }, 404);
+
+				if (path === "/api/apps/toggle" && req.method === "POST") {
+					if (typeof body.enabled !== "boolean") return json({ error: "enabled required" }, 400);
+					if (body.enabled && !project.launch) {
+						return json({ error: `${name} has no start command yet; set one with Command` }, 400);
+					}
+					await (body.enabled ? startProject(project) : stopProject(project));
+					return json({ ok: true });
 				}
-				await setAppRunning(body.name, body.enabled);
-				return json({ ok: true });
+
+				if (path === "/api/apps/override" && req.method === "POST") {
+					const command = typeof body.command === "string" ? body.command.trim() : "";
+					const app = typeof body.app === "string" ? body.app.trim() : "";
+					if (app && (!app.endsWith(".app") || !(await exists(app)))) {
+						return json({ error: `${app} is not an installed .app` }, 400);
+					}
+					await writeOverride(name, { ...(command && { command }), ...(app && { app }) });
+					return json({ ok: true });
+				}
+
+				if (path === "/api/apps/log") return json({ text: await readProjectLog(name) });
+
+				if (path === "/api/apps/open" && req.method === "POST") {
+					if (body.target !== "finder" && body.target !== "editor") {
+						return json({ error: "target must be finder or editor" }, 400);
+					}
+					await openProject(project, body.target);
+					return json({ ok: true });
+				}
 			}
 
 			if (path === "/api/agents") {

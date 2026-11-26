@@ -5,9 +5,12 @@ output, `~/git`, and dotfiles: listening ports, your local dev projects, the
 global `AGENTS.md`, omp skills, and MCP servers.
 
 Bun server + one HTML file for the panel itself. No build step, no
-framework there. The desktop shell (`personalui.app`) is a ~60-line
+framework there. The desktop shell (`personalui.app`) is a small
 Swift/AppKit/WebKit native wrapper - not Electron, no bundled runtime -
-compiled once with `swiftc` (ships with Xcode Command Line Tools).
+compiled once with `swiftc` (ships with Xcode Command Line Tools). It has a
+real menu bar (Cmd+Q, Cmd+W, Cmd+R reload, and the Edit shortcuts the
+AGENTS.md editor needs), remembers its window frame, and opens any link that
+leaves the panel, such as a project's `localhost` port, in the default browser.
 
 ## Run
 
@@ -53,7 +56,7 @@ omp-panel stop         # stop
 | Tab | Shows | Writes |
 |---|---|---|
 | Ports | Every listening TCP socket with pid and full argv | `kill` (SIGTERM, then SIGKILL) |
-| Apps | Every `~/git` repo with a `dev` or `start` script in `package.json`, with live running state | starts/stops its dev server |
+| Apps | Every direct folder under `~/git`, including hidden and non-Git folders, with running or stopped state, listening ports, and git branch and uncommitted file count, refreshed every 3 seconds while visible | starts/stops any project; saves custom start commands and linked apps to `~/.config/personalui/projects.json` |
 | AGENTS.md | `~/.agents/AGENTS.md` | the file itself |
 | Skills | Every skill in `skills.customDirectories` | `skills.ignoredSkills` in `~/.omp/agent/config.yml` |
 | MCP | Servers from every config omp discovers | `disabledServers` in `~/.omp/agent/mcp.json` |
@@ -78,14 +81,35 @@ Config writes go through `yaml`'s `parseDocument`, so comments and key order in
 - The Ports tab lists listeners only (`lsof -sTCP:LISTEN`). A stale `CLOSE_WAIT`
   client socket can still block a `bind()` without appearing here.
 - Killing (Ports) is SIGTERM, then SIGKILL if it's still alive after 3s.
-- Stopping a project (Apps) stops its whole process tree (launchd job-level
-  kill), so a bundler's child processes do not leak behind.
-- Running state comes from matching `lsof -d cwd` against each project's
-  path, not the process argv: the bundler binary rarely has the project
-  path in it, but `npm run dev` et al. always execute with cwd set there.
-- Starting a project picks its package manager from the lockfile checked
-  in (`bun.lock(b)`, `pnpm-lock.yaml`, `yarn.lock`, else `npm`) and runs it
-  as its own `~/Library/LaunchAgents` job, same reasoning as the panel's
-  own server: a plain background child would die with this server on its
-  next restart.
-- `OMP_PANEL_GIT_DIR` overrides the projects root (default `~/git`).
+- Every Apps row has a working switch. Turning one on uses the first launch
+  source found: a saved custom command, a linked app, a Tauri app installed
+  under its `productName`, a `dev` or `start` script in `package.json` (package
+  manager picked from the lockfile), a compose file (`docker compose up`), then
+  `start.sh`, `run.sh` or `dev.sh`. A folder with none of those opens its
+  Command editor instead. Command buttons set a per-project start command
+  (`zsh -lc` inside the folder) or link an installed `.app`; clearing both goes
+  back to auto detection.
+- Commands run as their own `~/Library/LaunchAgents` job, same reasoning as
+  the panel's own server: a plain background child would die with this server
+  on its next restart. Output goes to a log the Log button shows live.
+- Turning a project off stops it however it was started: the panel's launchd
+  job is booted out, a linked app is asked to quit, and whatever still matches
+  the project (a server started from a terminal, leftovers) gets SIGTERM, then
+  SIGKILL. The panel's own project switch is disabled so it cannot stop itself.
+- Running state matches process working directories, executable paths
+  (including a linked app's bundle), and absolute script paths against each
+  project. Shells, terminal multiplexers, coding agents (omp, claude, codex),
+  editors and pagers do not count just because their cwd is in a project.
+  Matching process names and PIDs appear beneath running rows, and their
+  listening ports are clickable.
+- The Apps tab refreshes automatically by default while visible; uncheck
+  `auto` to pause updates, or use Refresh to sample immediately. `running only`
+  hides stopped projects. The last successful check is displayed; a failed
+  scan marks the displayed results as stale.
+- Git status is cached per repo until HEAD or the index changes, or for 30s,
+  and runs with `--no-optional-locks` so it never rewrites the index.
+- Detection requires a visible host process associated with the project. A
+  remote service, or a container without a host process in the project,
+  cannot be inferred from its source folder; link an app or set a command.
+- `OMP_PANEL_GIT_DIR` overrides the projects root (default `~/git`);
+  `OMP_PANEL_PROJECTS_JSON` overrides the project settings file.

@@ -3,7 +3,7 @@
 	<head>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
-		<title>omp panel</title>
+		<title>personalui</title>
 		<style>
 			:root {
 				--bg: #0d1017;
@@ -188,11 +188,45 @@
 			.empty { padding: 40px; text-align: center; color: var(--muted); }
 			.empty code { color: var(--fg); }
 			.hint { color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+
+			button.btn.sm { padding: 4px 10px; font-size: 12.5px; }
+			a.pill.port { text-decoration: none; }
+			a.pill.port:hover { border-color: var(--accent); }
+			.pill.dirty { color: var(--warning); border-color: rgba(224, 179, 65, 0.35); }
+			.app-item { border-bottom: 1px solid var(--border); }
+			.app-item:last-child { border-bottom: 0; }
+			.app-item .row { border-bottom: 0; }
+			.app-item .actions { display: flex; gap: 6px; flex: none; }
+			.app-detail { padding: 4px 16px 14px 68px; display: grid; gap: 10px; }
+			.app-detail label { display: grid; gap: 4px; color: var(--muted); font-size: 12.5px; }
+			.app-detail input[type="text"] {
+				background: var(--bg);
+				border: 1px solid var(--border);
+				color: var(--fg);
+				border-radius: 8px;
+				padding: 7px 10px;
+				font: 12.5px ui-monospace, "SF Mono", Menlo, monospace;
+				outline: none;
+			}
+			.app-detail input[type="text"]:focus { border-color: var(--accent); }
+			.app-detail .hint { margin-top: 0; }
+			pre.log {
+				margin: 0;
+				max-height: 280px;
+				overflow: auto;
+				background: var(--bg);
+				border: 1px solid var(--border);
+				border-radius: 8px;
+				padding: 10px 12px;
+				font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace;
+				white-space: pre-wrap;
+				word-break: break-all;
+			}
 		</style>
 	</head>
 	<body>
 		<header>
-			<div class="brand">omp<span>·</span>panel</div>
+			<div class="brand">personal<span>·</span>ui</div>
 			<nav>
 				<button data-tab="ports" class="active">Ports</button>
 				<button data-tab="apps">Apps</button>
@@ -218,9 +252,11 @@
 				<div class="toolbar">
 					<input type="search" id="app-filter" placeholder="Filter projects…" />
 					<button class="btn" id="apps-refresh">Refresh</button>
-					<label class="toggle-wrap"><input type="checkbox" id="apps-auto" /> auto</label>
+					<label class="toggle-wrap"><input type="checkbox" id="apps-auto" checked /> auto</label>
+					<label class="toggle-wrap"><input type="checkbox" id="apps-running-only" /> running only</label>
 				</div>
 				<div class="card" id="apps-list"></div>
+				<div class="hint" id="apps-sample" role="status"></div>
 			</section>
 
 			<section class="panel" id="panel-agents">
@@ -284,6 +320,7 @@
 						p.classList.toggle("active", p.id === `panel-${btn.dataset.tab}`);
 					}
 					loaders[btn.dataset.tab]?.();
+					syncAppsAuto();
 				});
 			}
 
@@ -394,7 +431,7 @@
 				return `
 					<div class="row">
 						<label class="sw">
-							<input type="checkbox" ${enabled ? "checked" : ""} data-ep="${endpoint}" data-name="${esc(name)}" />
+							<input type="checkbox" ${enabled ? "checked" : ""} data-ep="${endpoint}" data-name="${esc(name)}" aria-label="${esc(name)}" />
 							<span></span>
 						</label>
 						<div class="grow">
@@ -464,42 +501,225 @@
 			}
 
 			// ---- apps
+			// The list re-renders from scratch on every change, so which project has
+			// its Command editor or log open lives here rather than in the DOM.
 			let appRows = [];
+			let appEditor = null;
+			let appLog = null;
+			const appsList = $("#apps-list");
+
+			function gitPill(g) {
+				if (!g) return "";
+				const parts = [esc(g.branch || "detached")];
+				if (g.changes) parts.push(`${g.changes} changed`);
+				if (g.ahead) parts.push(`↑${g.ahead}`);
+				if (g.behind) parts.push(`↓${g.behind}`);
+				return `<span class="pill ${g.changes ? "dirty" : ""}" title="git branch and uncommitted files">${parts.join(" · ")}</span>`;
+			}
+
+			function appItem(r) {
+				const name = esc(r.name);
+				const launch = r.launch
+					? `${r.launch.kind === "app" ? "opens " : ""}${r.launch.target} (${r.launch.source})`
+					: "no start command";
+				const evidence = r.processes.map((p) => `${p.command} ${p.pid}`).join(", ");
+				const sub = r.running ? `${launch} · ${evidence}` : launch;
+				const ports = r.ports
+					.map((p) => `<a class="pill port" href="http://localhost:${p}" target="_blank" rel="noreferrer" title="Open localhost:${p}">:${p}</a>`)
+					.join(" ");
+				const editor = appEditor !== r.name ? "" : `
+					<div class="app-detail">
+						<label>Start command
+							<input type="text" data-field="command" value="${esc(r.override?.command ?? "")}"
+								placeholder="${esc(r.launch?.kind === "command" && r.launch.source !== "custom" ? `auto: ${r.launch.target}` : "e.g. uv run python app.py")}" />
+						</label>
+						<label>Linked app
+							<input type="text" data-field="app" value="${esc(r.override?.app ?? "")}"
+								placeholder="${esc(r.launch?.kind === "app" && r.launch.source !== "custom" ? `auto: ${r.launch.target}` : "/Applications/Name.app")}" />
+						</label>
+						<div class="actions">
+							<button class="btn sm primary" data-app-save="${name}">Save</button>
+							<button class="btn sm" data-app-action="command" data-name="${name}">Cancel</button>
+						</div>
+						<div class="hint">The command runs through <code>zsh -lc</code> inside the project folder. A linked app is opened and quit by the switch and counts as this project when running. Leave both empty to go back to auto detection.</div>
+					</div>`;
+				const log = appLog !== r.name ? "" : `
+					<div class="app-detail"><pre class="log" data-log="${name}">loading…</pre></div>`;
+				return `
+					<div class="app-item">
+						<div class="row">
+							<label class="sw" title="${r.self ? "This panel runs from here, so it cannot stop itself" : ""}">
+								<input type="checkbox" data-app-toggle="${name}" aria-label="Run ${name}" ${r.running ? "checked" : ""} ${r.self ? "disabled" : ""} />
+								<span></span>
+							</label>
+							<div class="grow">
+								<div class="title">${name} <span class="pill ${r.running ? "on" : ""}">${r.running ? "running" : "stopped"}</span>
+									${r.self ? '<span class="pill self">this panel</span>' : ""} ${gitPill(r.git)} ${ports}</div>
+								<div class="sub mono" title="${esc(`${r.path}\n${sub}`)}">${esc(sub)}</div>
+							</div>
+							<div class="actions">
+								${r.log ? `<button class="btn sm" data-app-action="log" data-name="${name}">${appLog === r.name ? "Hide log" : "Log"}</button>` : ""}
+								<button class="btn sm" data-app-action="command" data-name="${name}">Command</button>
+								<button class="btn sm" data-app-action="finder" data-name="${name}">Finder</button>
+								<button class="btn sm" data-app-action="editor" data-name="${name}">Editor</button>
+							</div>
+						</div>
+						${editor}${log}
+					</div>`;
+			}
+
 			function renderApps() {
 				const q = $("#app-filter").value.trim().toLowerCase();
-				const rows = appRows.filter((r) => !q || `${r.name} ${r.path}`.toLowerCase().includes(q));
-				const on = appRows.filter((r) => r.running).length;
-				$("#apps-list").innerHTML = rows.length
-					? rows
-							.map((r) =>
-								toggleRow({
-									name: r.name,
-									enabled: r.running,
-									title: `${esc(r.name)} ${r.running ? '<span class="pill on">running</span>' : ""}`,
-									sub: `${r.path} · ${r.command}`,
-									endpoint: "/api/apps/toggle",
-								}),
-							)
-							.join("")
-					: `<div class="empty">No runnable projects found in ~/git.</div>`;
-				wireToggles($("#apps-list"), loadApps);
-				say(`${on}/${appRows.length} projects running`);
+				const runningOnly = $("#apps-running-only").checked;
+				const rows = appRows.filter((r) =>
+					(!runningOnly || r.running) &&
+					(!q || `${r.name} ${r.launch?.target ?? ""} ${r.git?.branch ?? ""}`.toLowerCase().includes(q)));
+				appsList.innerHTML = rows.length
+					? rows.map(appItem).join("")
+					: `<div class="empty">${appRows.length ? "No projects match." : "No project folders found in ~/git."}</div>`;
+				refreshAppLog();
 			}
-			async function loadApps() {
+
+			async function refreshAppLog() {
+				if (!appLog) return;
+				const name = appLog;
 				try {
-					appRows = await api("/api/apps");
-					renderApps();
+					const { text } = await api(`/api/apps/log?name=${encodeURIComponent(name)}`);
+					const pre = [...appsList.querySelectorAll("pre[data-log]")].find((el) => el.dataset.log === name);
+					if (!pre || pre.textContent === (text || "(empty)")) return;
+					const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8;
+					pre.textContent = text || "(empty)";
+					if (atBottom || pre.dataset.loaded !== "1") pre.scrollTop = pre.scrollHeight;
+					pre.dataset.loaded = "1";
 				} catch (e) {
 					say(e.message, "err");
 				}
 			}
+
+			let appsRequestId = 0;
+			async function loadApps() {
+				const requestId = ++appsRequestId;
+				try {
+					const rows = await api("/api/apps");
+					if (requestId !== appsRequestId) return;
+					// Re-rendering would wipe what is being typed into the Command editor.
+					const typing = document.activeElement?.closest?.("#apps-list .app-detail");
+					if (!typing && (JSON.stringify(rows) !== JSON.stringify(appRows) || !appsList.hasChildNodes())) {
+						appRows = rows;
+						renderApps();
+					} else {
+						refreshAppLog();
+					}
+					$("#apps-sample").textContent = `Checked ${new Date().toLocaleTimeString()} · ${rows.filter((r) => r.running).length}/${rows.length} running`;
+				} catch (e) {
+					if (requestId === appsRequestId) {
+						$("#apps-sample").textContent = `Status unavailable; displayed results are stale. ${e.message}`;
+						say(e.message, "err");
+					}
+				}
+			}
+
+			function postApp(path, body) {
+				return api(path, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(body),
+				});
+			}
+
+			appsList.addEventListener("change", async (e) => {
+				const input = e.target.closest("input[data-app-toggle]");
+				if (!input) return;
+				const name = input.dataset.appToggle;
+				const row = appRows.find((r) => r.name === name);
+				if (input.checked && !row?.launch) {
+					input.checked = false;
+					appEditor = name;
+					renderApps();
+					appsList.querySelector(".app-detail input[data-field=command]")?.focus();
+					say(`Set a start command for ${name} first`, "err");
+					return;
+				}
+				input.disabled = true;
+				say(`${input.checked ? "Starting" : "Stopping"} ${name}…`);
+				try {
+					await postApp("/api/apps/toggle", { name, enabled: input.checked });
+					say(`${name} ${input.checked ? "started" : "stopped"}`, "ok");
+				} catch (err) {
+					input.checked = !input.checked;
+					say(err.message, "err");
+				}
+				input.disabled = false;
+				await loadApps();
+				// Servers take a moment to bind their port after the process appears.
+				setTimeout(loadApps, 1500);
+			});
+
+			appsList.addEventListener("click", async (e) => {
+				const save = e.target.closest("button[data-app-save]");
+				if (save) {
+					const detail = save.closest(".app-detail");
+					const name = save.dataset.appSave;
+					try {
+						await postApp("/api/apps/override", {
+							name,
+							command: detail.querySelector("[data-field=command]").value,
+							app: detail.querySelector("[data-field=app]").value,
+						});
+						appEditor = null;
+						say(`${name} saved`, "ok");
+						save.blur();
+						appRows = [];
+						await loadApps();
+					} catch (err) {
+						say(err.message, "err");
+					}
+					return;
+				}
+				const btn = e.target.closest("button[data-app-action]");
+				if (!btn) return;
+				const { appAction: action, name } = btn.dataset;
+				if (action === "command" || action === "log") {
+					if (action === "command") appEditor = appEditor === name ? null : name;
+					else appLog = appLog === name ? null : name;
+					renderApps();
+					if (appEditor === name) appsList.querySelector(".app-detail input[data-field=command]")?.focus();
+					return;
+				}
+				try {
+					await postApp("/api/apps/open", { name, target: action });
+				} catch (err) {
+					say(err.message, "err");
+				}
+			});
+
+			appsList.addEventListener("keydown", (e) => {
+				if (e.target.matches?.(".app-detail input") && e.key === "Enter") {
+					e.target.closest(".app-detail").querySelector("button[data-app-save]").click();
+				} else if (e.key === "Escape" && appEditor) {
+					appEditor = null;
+					renderApps();
+				}
+			});
+
 			loaders.apps = loadApps;
 			$("#apps-refresh").addEventListener("click", loadApps);
 			$("#app-filter").addEventListener("input", renderApps);
+			$("#apps-running-only").addEventListener("change", renderApps);
 			let appsAutoTimer;
-			$("#apps-auto").addEventListener("change", (e) => {
+			function syncAppsAuto() {
 				clearInterval(appsAutoTimer);
-				if (e.target.checked) appsAutoTimer = setInterval(loadApps, 3000);
+				if ($("#apps-auto").checked && $("#panel-apps").classList.contains("active") && !document.hidden) {
+					appsAutoTimer = setInterval(loadApps, 3000);
+				}
+			}
+			$("#apps-auto").addEventListener("change", () => {
+				if ($("#apps-auto").checked) loadApps();
+				syncAppsAuto();
+			});
+			document.addEventListener("visibilitychange", () => {
+				if (!document.hidden && $("#panel-apps").classList.contains("active")) loadApps();
+				syncAppsAuto();
 			});
 
 			// ---- skills
