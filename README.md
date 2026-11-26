@@ -80,7 +80,7 @@ same reason.
 - The Ports tab lists listeners only (`lsof -sTCP:LISTEN`). A stale `CLOSE_WAIT`
   client socket can still block a `bind()` without appearing here.
 - Killing (Ports) is SIGTERM, then SIGKILL if it's still alive after 3s.
-- Every Apps row has a working switch. Turning one on uses the first launch
+- Every Projects row has a working switch. Turning one on uses the first launch
   source found: a saved custom command, a linked app, a Tauri app installed
   under its `productName`, a `dev` or `start` script in `package.json` (package
   manager picked from the lockfile), a compose file (`docker compose up`), then
@@ -101,7 +101,7 @@ same reason.
   editors and pagers do not count just because their cwd is in a project.
   Matching process names and PIDs appear beneath running rows, and their
   listening ports are clickable.
-- The Apps tab refreshes automatically by default while visible; uncheck
+- The Projects page refreshes automatically by default while visible; uncheck
   `auto` to pause updates, or use Refresh to sample immediately. `running only`
   hides stopped projects. The last successful check is displayed; a failed
   scan marks the displayed results as stale.
