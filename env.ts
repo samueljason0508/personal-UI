@@ -127,7 +127,9 @@ async function loginEnv(): Promise<Map<string, string>> {
 	const marker = "\0__PERSONALUI_ENV__\0";
 	const user = process.env.USER ?? "";
 	const proc = Bun.spawn([SHELL, "-lic", `printf '\\0__PERSONALUI_ENV__\\0'; env -0`], {
-		env: { HOME, USER: user, LOGNAME: user, SHELL, TERM: "dumb" },
+		// launchd hands every GUI terminal this PATH; without it zsh falls back to
+		// its compiled-in default, which adds entries like /usr/ucb no terminal has.
+		env: { HOME, USER: user, LOGNAME: user, SHELL, TERM: "dumb", PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
 		cwd: HOME,
 		stdin: "ignore",
 		stdout: "pipe",
