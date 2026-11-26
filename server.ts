@@ -2,15 +2,15 @@
 // Binds loopback only. omp settings are written to the same files omp itself
 // reads; the panel's own per-project settings live in PROJECTS_JSON.
 import { $ } from "bun";
-import { Document, parse, parseDocument } from "yaml";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { globalEnv, packages, projectEnvs, revealGlobal, revealProject, runtimes } from "./env.ts";
+import { addServer, deleteServer, listMcp, MCP_CLIENTS, setClient, splitCommand, testServer, type McpClient, type McpDef } from "./mcp.ts";
+import { agentsTargets, coverProfile, deleteSkill, listSkills, readSkill, setSkillApp, setSkillEnabled, setSkillOmp, shareSkill, syncAgents, syncSkills, uncoveredProfiles } from "./skills.ts";
+import { listAccounts } from "./accounts.ts";
 
 const HOME = homedir();
-const CONFIG_YML = join(HOME, ".omp/agent/config.yml");
-const MCP_JSON = join(HOME, ".omp/agent/mcp.json");
 const AGENTS_MD = join(HOME, ".agents/AGENTS.md");
 const GIT_DIR = process.env.OMP_PANEL_GIT_DIR ?? join(HOME, "git");
 /** The panel's own per-project settings (custom start commands, linked apps). */
@@ -24,6 +24,10 @@ export interface PortRow {
 	address: string;
 	argv: string;
 	self: boolean;
+	/** The ~/git project this process belongs to, by the same matching the Apps page uses. */
+	project: string | null;
+	/** Part of macOS itself (/System, /usr/libexec, /usr/sbin), not something you started. */
+	system: boolean;
 }
 
 export interface ProjectRow {
@@ -56,32 +60,6 @@ export interface GitInfo {
 	behind: number;
 }
 
-export interface SkillRow {
-	name: string;
-	description: string;
-	dir: string;
-	enabled: boolean;
-}
-
-export interface McpRow {
-	name: string;
-	transport: string;
-	target: string;
-	enabled: boolean;
-	disabledByList: boolean;
-	/** Label of the highest-precedence config that defines this server. */
-	source: string;
-	/** Lower-precedence configs defining the same name; omp ignores these. */
-	shadowedBy: string[];
-}
-
-export interface McpListing {
-	rows: McpRow[];
-	/** Where `disabledServers` is written, which may not exist yet. */
-	denylistPath: string;
-	sources: { label: string; path: string; count: number }[];
-}
-
 /** Used by every route, so the content-type stays in one place. */
 function json(data: unknown, status = 200): Response {
 	return new Response(JSON.stringify(data), {
@@ -97,18 +75,6 @@ function json(data: unknown, status = 200): Response {
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	return value as Record<string, unknown>;
-}
-
-function asStringList(value: unknown): string[] {
-	if (!Array.isArray(value)) return [];
-	return value.filter((v): v is string => typeof v === "string");
-}
-
-/** Read a `section.key` string array out of the parsed config document. */
-function configStringList(doc: Document, section: string, key: string): string[] {
-	const root = asRecord(doc.toJSON());
-	const sec = asRecord(root?.[section]);
-	return asStringList(sec?.[key]);
 }
 
 // ------------------------------------------------------------------- ports
@@ -131,11 +97,18 @@ async function psField(field: "comm" | "command"): Promise<Map<number, string>> 
  */
 async function listPorts(): Promise<PortRow[]> {
 	// Two batched ps calls rather than two per listener.
-	const [out, comms, argvs] = await Promise.all([
+	const [out, comms, argvs, projects, processes, canonicalRoot] = await Promise.all([
 		$`lsof -nP -iTCP -sTCP:LISTEN`.nothrow().text(),
 		psField("comm"),
 		psField("command"),
+		findProjects(),
+		listProjectProcesses(),
+		realpath(GIT_DIR).catch(() => GIT_DIR),
 	]);
+	const owner = new Map<number, string>();
+	for (const project of projects) {
+		for (const proc of matchProcesses(project, processes, canonicalRoot)) owner.set(proc.pid, project.name);
+	}
 	const seen = new Set<string>();
 	const rows: PortRow[] = [];
 
@@ -164,6 +137,8 @@ async function listPorts(): Promise<PortRow[]> {
 			address,
 			argv: argvs.get(pid) ?? "",
 			self: pid === process.pid,
+			project: owner.get(pid) ?? null,
+			system: /^\/(System|usr\/libexec|usr\/sbin|Library\/Apple)\//.test(comm ?? ""),
 		});
 	}
 	return rows.sort((a, b) => a.port - b.port);
@@ -332,7 +307,8 @@ async function detectLaunch(path: string, override: ProjectOverride | null, app:
 	return null;
 }
 
-/** Every direct directory under ~/git is a project, whether or not it has a launch command. */
+/** Every visible directory under ~/git is a project, whether or not it has a launch command.
+ *  Dot folders (`.metadata`, tool caches) are tool state, not projects. */
 async function findProjects(): Promise<ProjectInfo[]> {
 	const [entries, overrides] = await Promise.all([
 		readdir(GIT_DIR, { withFileTypes: true }).catch(() => []),
@@ -340,7 +316,7 @@ async function findProjects(): Promise<ProjectInfo[]> {
 	]);
 	const rows = await Promise.all(
 		entries
-			.filter((e) => e.isDirectory())
+			.filter((e) => e.isDirectory() && !e.name.startsWith("."))
 			.map(async (entry): Promise<ProjectInfo> => {
 				const path = join(GIT_DIR, entry.name);
 				const override = overrides[entry.name] ?? null;
@@ -595,200 +571,27 @@ async function openProject(project: ProjectInfo, target: "finder" | "editor"): P
 	if (result.exitCode !== 0) throw new Error(result.stderr.toString().trim() || `failed to open ${project.name}`);
 }
 
-// ------------------------------------------------------------------- skills
-
-/** Pull `description:` from SKILL.md frontmatter. Uses the real parser so
- *  folded/literal block scalars (`description: >`) resolve to their text. */
-function frontmatterDescription(src: string): string {
-	if (!src.startsWith("---")) return "";
-	const end = src.indexOf("\n---", 3);
-	if (end === -1) return "";
-	const front = asRecord(parse(src.slice(3, end)));
-	return typeof front?.description === "string" ? front.description.trim() : "";
-}
-
-async function listSkills(): Promise<SkillRow[]> {
-	const doc = parseDocument((await readFile(CONFIG_YML, "utf8").catch(() => "")) || "{}");
-	const ignored = new Set(configStringList(doc, "skills", "ignoredSkills"));
-	const rows: SkillRow[] = [];
-
-	for (const dir of configStringList(doc, "skills", "customDirectories")) {
-		const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-		for (const entry of entries) {
-			if (!entry.isDirectory()) continue;
-			const src = await readFile(join(dir, entry.name, "SKILL.md"), "utf8").catch(() => null);
-			if (src === null) continue;
-			rows.push({
-				name: entry.name,
-				description: frontmatterDescription(src),
-				dir,
-				enabled: !ignored.has(entry.name),
-			});
-		}
-	}
-	return rows.sort((a, b) => a.name.localeCompare(b.name));
-}
-
-async function setSkillEnabled(name: string, enabled: boolean): Promise<void> {
-	// parseDocument (not parse) so comments and key order in config.yml survive.
-	const doc = parseDocument((await readFile(CONFIG_YML, "utf8").catch(() => "")) || "{}");
-	const ignored = new Set(configStringList(doc, "skills", "ignoredSkills"));
-	if (enabled) ignored.delete(name);
-	else ignored.add(name);
-	doc.setIn(["skills", "ignoredSkills"], [...ignored].sort());
-	await writeFile(CONFIG_YML, doc.toString(), "utf8");
-}
-
-/** Removes the skill's directory from disk, not just config - this is a
- *  delete, not a hide. Also drops any stale `ignoredSkills` entry left
- *  pointing at a name that no longer exists. */
-async function deleteSkill(name: string): Promise<void> {
-	const skill = (await listSkills()).find((s) => s.name === name);
-	if (!skill) throw new Error(`unknown skill ${name}`);
-	await rm(join(skill.dir, skill.name), { recursive: true, force: true });
-
-	const doc = parseDocument((await readFile(CONFIG_YML, "utf8").catch(() => "")) || "{}");
-	const ignored = new Set(configStringList(doc, "skills", "ignoredSkills"));
-	if (ignored.delete(name)) {
-		doc.setIn(["skills", "ignoredSkills"], [...ignored].sort());
-		await writeFile(CONFIG_YML, doc.toString(), "utf8");
-	}
-}
-
-// ---------------------------------------------------------------------- mcp
-
-/**
- * Every config omp discovers MCP servers from, in omp's precedence order.
- * The first definition of a name wins; later ones are shadowed, not merged.
- * `key` is the property holding the server map in that file's shape.
- */
-const MCP_SOURCES: { label: string; path: string; key: string; toml?: true }[] = [
-	{ label: "omp", path: join(HOME, ".omp/agent/mcp.json"), key: "mcpServers" },
-	{ label: "omp", path: join(HOME, ".omp/agent/.mcp.json"), key: "mcpServers" },
-	{ label: "claude", path: join(HOME, ".claude.json"), key: "mcpServers" },
-	{ label: "claude", path: join(HOME, ".claude/mcp.json"), key: "mcpServers" },
-	{ label: "codex", path: join(HOME, ".codex/config.toml"), key: "mcp_servers", toml: true },
-	{ label: "gemini", path: join(HOME, ".gemini/settings.json"), key: "mcpServers" },
-	{ label: "cursor", path: join(HOME, ".cursor/mcp.json"), key: "mcpServers" },
-	{ label: "opencode", path: join(HOME, ".config/opencode/opencode.json"), key: "mcp" },
-];
-
-async function readConfigFile(path: string, toml?: true): Promise<Record<string, unknown>> {
-	const text = await readFile(path, "utf8").catch(() => "");
-	if (!text.trim()) return {};
-	try {
-		return asRecord(toml ? Bun.TOML.parse(text) : JSON.parse(text)) ?? {};
-	} catch {
-		return {};
-	}
-}
-
-/** The denylist omp applies across every source, in omp's own config. */
-async function readDenylist(): Promise<string[]> {
-	const cfg = await readConfigFile(MCP_JSON);
-	return asStringList(cfg.disabledServers);
-}
-
-async function listMcp(): Promise<McpListing> {
-	const disabled = new Set(await readDenylist());
-	const byName = new Map<string, McpRow>();
-	const sources: { label: string; path: string; count: number }[] = [];
-
-	for (const src of MCP_SOURCES) {
-		const cfg = await readConfigFile(src.path, src.toml);
-		const servers = asRecord(cfg[src.key]);
-		if (!servers) continue;
-		const names = Object.keys(servers);
-		if (names.length === 0) continue;
-		sources.push({ label: src.label, path: src.path, count: names.length });
-
-		for (const [name, value] of Object.entries(servers)) {
-			// First definition wins; record later ones as shadowed instead.
-			const existing = byName.get(name);
-			if (existing) {
-				if (!existing.shadowedBy.includes(src.label)) existing.shadowedBy.push(src.label);
-				continue;
-			}
-			const entry = asRecord(value) ?? {};
-			const url = typeof entry.url === "string" ? entry.url : undefined;
-			const command = typeof entry.command === "string" ? entry.command : undefined;
-			const target = url ?? [command, ...asStringList(entry.args)].filter(Boolean).join(" ");
-			byName.set(name, {
-				name,
-				transport: typeof entry.type === "string" ? entry.type : url ? "http" : "stdio",
-				target: target || "-",
-				// disabledServers is the cross-source denylist; the entry's own
-				// `enabled: false` is the weaker per-entry switch.
-				enabled: !disabled.has(name) && entry.enabled !== false,
-				disabledByList: disabled.has(name),
-				source: src.label,
-				shadowedBy: [],
-			});
-		}
-	}
-
-	return {
-		rows: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)),
-		denylistPath: MCP_JSON,
-		sources,
-	};
-}
-
-async function setMcpEnabled(name: string, enabled: boolean): Promise<void> {
-	// Writes omp's own mcp.json even when the server is defined elsewhere:
-	// disabledServers is a cross-source denylist keyed by name.
-	const cfg = await readConfigFile(MCP_JSON);
-	const disabled = new Set(asStringList(cfg.disabledServers));
-	if (enabled) disabled.delete(name);
-	else disabled.add(name);
-	cfg.disabledServers = [...disabled].sort();
-	await mkdir(dirname(MCP_JSON), { recursive: true });
-	await writeFile(MCP_JSON, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
-}
-
-/**
- * Removes the server from every source file that defines it, not just the
- * highest-precedence one - deleting only the winning definition would let
- * a shadowed lower-precedence one quietly take its place afterward. JSON
- * sources round-trip through JSON.stringify like `setMcpEnabled` already
- * does; the one TOML source (codex) round-trips through Bun.TOML, which
- * does not preserve comments the way `yaml`'s parseDocument does for
- * config.yml, so a delete there may reformat the file.
- */
-async function deleteMcp(name: string): Promise<void> {
-	let found = false;
-	for (const src of MCP_SOURCES) {
-		const cfg = await readConfigFile(src.path, src.toml);
-		const servers = asRecord(cfg[src.key]);
-		if (!servers || !(name in servers)) continue;
-		found = true;
-		delete servers[name];
-		const text = src.toml ? Bun.TOML.stringify(cfg) : `${JSON.stringify(cfg, null, 2)}\n`;
-		await writeFile(src.path, text, "utf8");
-	}
-	if (!found) throw new Error(`${name} not found in any MCP config`);
-
-	const denyCfg = await readConfigFile(MCP_JSON);
-	const disabled = new Set(asStringList(denyCfg.disabledServers));
-	if (disabled.delete(name)) {
-		denyCfg.disabledServers = [...disabled].sort();
-		await mkdir(dirname(MCP_JSON), { recursive: true });
-		await writeFile(MCP_JSON, `${JSON.stringify(denyCfg, null, 2)}\n`, "utf8");
-	}
-}
-
 // ------------------------------------------------------------------ routes
 
 const server = Bun.serve({
 	port: PORT,
 	hostname: "127.0.0.1",
-	idleTimeout: 30,
+	// MCP tests and package scans can take tens of seconds.
+	idleTimeout: 120,
 	async fetch(req) {
 		const path = new URL(req.url).pathname;
 
 		try {
 			if (path === "/" || path === "/index.html") {
 				return new Response(Bun.file(join(import.meta.dir, "index.html")));
+			}
+
+			if (path.startsWith("/ui/")) {
+				const file = join(import.meta.dir, "ui", path.slice(4));
+				if (!file.startsWith(join(import.meta.dir, "ui") + "/") || !(await Bun.file(file).exists())) {
+					return new Response("not found", { status: 404 });
+				}
+				return new Response(Bun.file(file), { headers: { "cache-control": "no-cache" } });
 			}
 
 			if (path === "/api/ports") return json(await listPorts());
@@ -865,36 +668,79 @@ const server = Bun.serve({
 					await writeFile(AGENTS_MD, await req.text(), "utf8");
 					return json({ ok: true });
 				}
-				return json({
-					path: AGENTS_MD,
-					content: await readFile(AGENTS_MD, "utf8").catch(() => ""),
-				});
+				const [content, targets, uncovered] = await Promise.all([
+					readFile(AGENTS_MD, "utf8").catch(() => ""), agentsTargets(), uncoveredProfiles(),
+				]);
+				return json({ path: AGENTS_MD, content, targets, uncovered });
+			}
+			if (path === "/api/agents/sync" && req.method === "POST") return json({ linked: await syncAgents() });
+			if (path === "/api/profiles/cover" && req.method === "POST") {
+				const body = asRecord(await req.json()) ?? {};
+				if (typeof body.dir !== "string") return json({ error: "dir required" }, 400);
+				await coverProfile(body.dir);
+				return json({ ok: true });
 			}
 
-			if (path === "/api/skills") return json(await listSkills());
+			if (path === "/api/accounts") return json(await listAccounts());
+
+			if (path === "/api/skills") return json({ ...(await listSkills()), uncovered: await uncoveredProfiles() });
+			if (path === "/api/skills/sync" && req.method === "POST") return json(await syncSkills());
+			if (path.startsWith("/api/skills/")) {
+				const params = new URL(req.url).searchParams;
+				const body = req.method === "POST" ? (asRecord(await req.json()) ?? {}) : {};
+				const name = req.method === "POST" ? body.name : params.get("name");
+				if (typeof name !== "string") return json({ error: "name required" }, 400);
+				if (path === "/api/skills/read") return json(await readSkill(name));
+				if (req.method === "POST") {
+					if (path === "/api/skills/enabled" && typeof body.on === "boolean") await setSkillEnabled(name, body.on);
+					else if (path === "/api/skills/omp" && typeof body.on === "boolean") await setSkillOmp(name, body.on);
+					else if (path === "/api/skills/app" && typeof body.app === "string" && typeof body.on === "boolean") await setSkillApp(name, body.app, body.on);
+					else if (path === "/api/skills/share") await shareSkill(name);
+					else if (path === "/api/skills/delete") await deleteSkill(name);
+					else return json({ error: "bad request" }, 400);
+					return json({ ok: true });
+				}
+			}
+
 			if (path === "/api/mcp") return json(await listMcp());
 
-			if ((path === "/api/skills/toggle" || path === "/api/mcp/toggle") && req.method === "POST") {
-				const body = asRecord(await req.json()) ?? {};
-				if (typeof body.name !== "string" || typeof body.enabled !== "boolean") {
-					return json({ error: "name and enabled required" }, 400);
-				}
-				if (path === "/api/skills/toggle") await setSkillEnabled(body.name, body.enabled);
-				else await setMcpEnabled(body.name, body.enabled);
-				return json({ ok: true });
-			}
-
-			if ((path === "/api/skills/delete" || path === "/api/mcp/delete") && req.method === "POST") {
+			if (path.startsWith("/api/mcp/") && req.method === "POST") {
 				const body = asRecord(await req.json()) ?? {};
 				if (typeof body.name !== "string") return json({ error: "name required" }, 400);
-				if (path === "/api/skills/delete") await deleteSkill(body.name);
-				else await deleteMcp(body.name);
-				return json({ ok: true });
+				if (path === "/api/mcp/client") {
+					if (!MCP_CLIENTS.includes(body.client as McpClient) || typeof body.on !== "boolean") {
+						return json({ error: "client and on required" }, 400);
+					}
+					await setClient(body.name, body.client as McpClient, body.on);
+					return json({ ok: true });
+				}
+				if (path === "/api/mcp/delete") {
+					await deleteServer(body.name);
+					return json({ ok: true });
+				}
+				if (path === "/api/mcp/test") return json(await testServer(body.name));
+				if (path === "/api/mcp/add") {
+					const target = typeof body.target === "string" ? body.target.trim() : "";
+					if (!target) return json({ error: "command or URL required" }, 400);
+					const isUrl = /^https?:\/\//.test(target);
+					const [command = "", ...args] = isUrl ? [] : splitCommand(target);
+					const env: Record<string, string> = {};
+					for (const line of String(body.env ?? "").split("\n")) {
+						const eq = line.indexOf("=");
+						if (eq > 0) env[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+					}
+					const def: McpDef = isUrl
+						? { kind: "url", command: "", args: [], env: {}, url: target, headers: env }
+						: { kind: "command", command, args, env, url: "", headers: {} };
+					const clients = (Array.isArray(body.clients) ? body.clients : []).filter((c): c is McpClient => MCP_CLIENTS.includes(c as McpClient));
+					await addServer(body.name, def, clients);
+					return json({ ok: true });
+				}
 			}
 
 			return new Response("not found", { status: 404 });
 		} catch (err) {
-			return json({ error: String(err) }, 500);
+			return json({ error: err instanceof Error ? err.message : String(err) }, 500);
 		}
 	},
 });

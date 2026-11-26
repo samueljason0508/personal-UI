@@ -122,7 +122,7 @@ async function run(argv: string[], env: Record<string, string>, timeout = 8000):
  * leak in. A marker separates anything the startup files print from `env -0`.
  */
 let envCache: { at: number; env: Map<string, string> } | undefined;
-async function loginEnv(): Promise<Map<string, string>> {
+export async function loginEnv(): Promise<Map<string, string>> {
 	if (envCache && Date.now() - envCache.at < 30_000) return envCache.env;
 	const marker = "\0__PERSONALUI_ENV__\0";
 	const user = process.env.USER ?? "";

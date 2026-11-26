@@ -30,7 +30,7 @@ async function startPanel(root: string, projectsJson: string) {
 	return { base, post, apps, stop: async () => { panel.kill(); await panel.exited; } };
 }
 
-test("Apps lists every direct folder and detects how each one starts", async () => {
+test("Apps lists every visible folder and detects how each one starts", async () => {
 	const root = await mkdtemp(join(tmpdir(), "omp-panel-apps-"));
 	let stopServer: (() => Promise<void>) | undefined;
 	try {
@@ -50,7 +50,7 @@ test("Apps lists every direct folder and detects how each one starts", async () 
 		const panel = await startPanel(root, join(root, "projects.json"));
 		stopServer = panel.stop;
 		const rows = await panel.apps();
-		expect(rows.map((row) => row.name)).toEqual([".hidden-folder", "bare-folder", "compose-project", "invalid-package", "python-project", "script-without-git"]);
+		expect(rows.map((row) => row.name)).toEqual(["bare-folder", "compose-project", "invalid-package", "python-project", "script-without-git"]);
 		const launch = (name: string) => rows.find((row) => row.name === name)?.launch ?? null;
 		expect(launch("bare-folder")).toBeNull();
 		expect(launch("python-project")).toBeNull();

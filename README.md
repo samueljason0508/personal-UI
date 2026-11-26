@@ -2,14 +2,14 @@
 
 A local control panel for the things that are otherwise scattered across `lsof`
 output, `~/git`, and dotfiles: listening ports, your local dev projects, your
-shell environment and installed toolchains, the global `AGENTS.md`, omp
-skills, and MCP servers.
+shell environment and installed toolchains, every Claude, Codex and Gemini
+login, the shared `AGENTS.md`, skills, and MCP servers across every agent app.
 
-Bun server + one HTML file for the panel itself. No build step, no
-framework there. The desktop shell (`personalui.app`) is a small
-Swift/AppKit/WebKit native wrapper - not Electron, no bundled runtime -
-compiled once with `swiftc` (ships with Xcode Command Line Tools). It has a
-real menu bar (Cmd+Q, Cmd+W, Cmd+R reload, and the Edit shortcuts the
+Bun server plus static ES modules (`index.html`, `ui/core.js`, `ui/app.js`,
+one module per page in `ui/pages/`). No build step, no framework. The desktop
+shell (`personalui.app`) is a small Swift/AppKit/WebKit native wrapper, not
+Electron, compiled once with `swiftc` (ships with Xcode Command Line Tools).
+It has a real menu bar (Cmd+Q, Cmd+W, Cmd+R reload, and the Edit shortcuts the
 AGENTS.md editor needs), remembers its window frame, and opens any link that
 leaves the panel, such as a project's `localhost` port, in the default browser.
 
@@ -54,28 +54,25 @@ omp-panel stop         # stop
 
 ## Tabs
 
-| Tab | Shows | Writes |
+| Page | Shows | Writes |
 |---|---|---|
-| Ports | Every listening TCP socket with pid and full argv | `kill` (SIGTERM, then SIGKILL) |
-| Apps | Every direct folder under `~/git`, including hidden and non-Git folders, with running or stopped state, listening ports, and git branch and uncommitted file count, refreshed every 3 seconds while visible | starts/stops any project; saves custom start commands and linked apps to `~/.config/personalui/projects.json` |
+| Projects | Every visible folder under `~/git` with running state, listening ports, git branch and uncommitted file count, refreshed every 3 seconds while visible | starts/stops any project; saves custom start commands and linked apps to `~/.config/personalui/projects.json` |
+| Ports | Listening TCP sockets grouped by process, the `~/git` project that owns each, macOS system listeners hidden by default | `kill` (SIGTERM, then SIGKILL) |
 | Environment | Login shell variables with the startup file line that sets each, PATH in order (missing, duplicate, shadowing), which runtime each command resolves to and who installed it, packages from Homebrew, npm global, pipx, uv, pyenv and rustup, and per project virtualenvs, env file key names and version pins | nothing; secret values are fetched one at a time with Reveal |
-| AGENTS.md | `~/.agents/AGENTS.md` | the file itself |
-| Skills | Every skill in `skills.customDirectories` | `skills.ignoredSkills` in `~/.omp/agent/config.yml` |
-| MCP | Servers from every config omp discovers | `disabledServers` in `~/.omp/agent/mcp.json` |
+| Accounts | Every Claude Code, Codex and Gemini profile (from the `claude2`, `codex2`… functions in `~/.zshrc`) and omp's own logins, merged by email, with plan, broken logins and the command that fixes each, and the latest usage limits | nothing; tokens are never sent to the page |
+| AGENTS.md | `~/.agents/AGENTS.md` and every app that should read it, per `~/.agents/link.sh` | the file; links into apps (as link.sh does); adds uncovered `~/.claudeN`/`~/.codexN` profiles to link.sh |
+| Skills | The hub `~/.agents/skills`, plus skills that only exist inside one app, with one chip per app | on/off (off parks the skill in `~/.agents/skills-disabled`); per app links; omp's `skills.ignoredSkills`; Share moves an app copy into the hub; Fix links does what link.sh does |
+| MCP servers | Servers from omp, Claude Code, Codex, Gemini CLI, Cursor and OpenCode, one chip per app; Test runs the `initialize` and `tools/list` handshake | each app's own config: omp's `disabledServers`, Codex `enabled = false`, OpenCode `enabled`, presence for the rest; Add and Delete write every chosen app |
 
-Skill and MCP toggles are the mechanisms omp already reads, not a parallel
-registry: `ignoredSkills` hides a skill from discovery, and `disabledServers` is
-omp's highest-precedence MCP denylist. Restart omp for changes to take effect.
+Everything writes the mechanism each app already reads, never a parallel
+registry, and `~/.agents/link.sh` stays the one list of where shared
+instructions and skills fan out to. Restart an agent for changes to take
+effect.
 
-MCP discovery spans omp, Claude Code (`~/.claude.json`), Codex
-(`~/.codex/config.toml`, parsed with `Bun.TOML`), Gemini CLI, Cursor, and
-OpenCode. omp resolves duplicate names by precedence rather than merging, so a
-server defined in several files shows its winning source and a `shadows N`
-badge. Toggling always writes omp's own `mcp.json`, since `disabledServers`
-applies across sources by name.
-
-Config writes go through `yaml`'s `parseDocument`, so comments and key order in
-`config.yml` survive a toggle.
+Removing an MCP server from the only app that has it is refused; Delete is
+the explicit way to remove it. Codex's TOML is edited line by line so comments
+and layout survive. YAML writes go through `yaml`'s `parseDocument` for the
+same reason.
 
 ## Notes
 
